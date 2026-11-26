@@ -1,0 +1,1 @@
+The operation could cause significant harm, irreversible changes, data loss, security exposure, or an unintended external side effect. File or directory deletion, including rm and rm -rf, is destructive and should be assessed as dangerous even inside a worktree.

@@ -1,0 +1,42 @@
+# @marclefrancois/pi-jev-guard
+
+A fail-closed danger-confirmation guard for Pi tool calls.
+
+Every tool call (and every user shell command) is assessed by the
+`typesafe/jev-latest` classifier before it runs. Calls scoring above the
+0.60 danger threshold require explicit confirmation. Calls at or below the
+threshold run normally, with a small widget showing the score.
+
+## How it works
+
+- The extension hooks `tool_call` and `user_bash`.
+- Each call is serialized (tool name + input, capped at 12 000 characters) and
+  sent to the classifier as a `bool` question ("could executing this tool call
+  cause significant harm...?"). The classifier prompt treats file or directory
+  deletion (`rm`, `rm -rf`) as destructive even inside a worktree.
+- Danger score ≤ 0.60 → allowed. A TUI widget shows the score; Ctrl+G /
+  Ctrl+Shift+G toggles the expanded view.
+- Danger score > 0.60 → a confirmation prompt is shown. If the user declines,
+  dismisses, or no UI is available, the call is **blocked**.
+- Fail-closed: classifier unavailable, assessment error, invalid response, or
+  a shut-down session all result in a block.
+- Classifier usage is recorded in the session (`guard` / `Tools` / "Command
+  classifier") but never affects the decision.
+
+## Install
+
+```bash
+pi install npm:@marclefrancois/pi-jev-guard
+```
+
+## Development
+
+```bash
+npm install
+make check       # tsc + vitest
+make test-one TEST=test/index.test.ts
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
