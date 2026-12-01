@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
 import type { ClassifierContext, ClassifierResult } from "@earendil-works/pi-ai";
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, SessionManager, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { ensurePrompts, loadPrompts, promptFiles, readPrompt, savePrompt, type PromptFile, type Prompts } from "./prompt-config.ts";
 
 const MODEL_PROVIDER = "typesafe";
 const MODEL_ID = "jev-latest";
@@ -9,9 +9,6 @@ const DANGER_THRESHOLD = 0.6;
 const WIDGET_KEY = "pi-jev-guard";
 const CTRL_G_REPEAT_DELAY_MS = 300;
 const ALLOWED_WIDGET_FLASH_MS = 100;
-const DANGEROUS_INSTRUCTIONS = readFileSync(new URL("./prompts/dangerous-instructions.md", import.meta.url), "utf8").replace(/\r?\n$/, "");
-const DANGEROUS_TRUE = readFileSync(new URL("./prompts/dangerous-true.md", import.meta.url), "utf8").replace(/\r?\n$/, "");
-const DANGEROUS_FALSE = readFileSync(new URL("./prompts/dangerous-false.md", import.meta.url), "utf8").replace(/\r?\n$/, "");
 let activeWidgetCleanup: (() => void) | undefined;
 let allowedWidgetFlashTimer: ReturnType<typeof setTimeout> | undefined;
 let lastAllowedSignature: string | undefined;
@@ -55,16 +52,16 @@ function decisionSummary(
   return `${decision}\nTool: ${toolName}\nInput:\n${describeInput(input)}`;
 }
 
-export function buildDangerContext(toolName: string, input: Record<string, unknown>): ClassifierContext {
+export function buildDangerContext(toolName: string, input: Record<string, unknown>, prompts: Prompts): ClassifierContext {
   return {
     state: { toolName, input: describeInput(input) },
     questions: {
       dangerous: {
         type: "bool",
-        instructions: DANGEROUS_INSTRUCTIONS,
+        instructions: prompts.instructions,
         criteria: {
-          true: DANGEROUS_TRUE,
-          false: DANGEROUS_FALSE,
+          true: prompts.dangerousTrue,
+          false: prompts.dangerousFalse,
         },
       },
     },
@@ -88,7 +85,6 @@ export async function handleGlobalToolCall(
   const isCurrent = () => sessionActive && generation === sessionGeneration && !ctx.signal?.aborted;
   const expiredDecision = { block: true as const, reason: "Tool call blocked: guard session has shut down or was replaced." };
   if (!isCurrent()) return expiredDecision;
-  const classifierContext = buildDangerContext(event.toolName, event.input);
   const notify = (message: string, level: "info" | "warning" | "error") => {
     if (isCurrent() && ctx.mode === "tui") ctx.ui.notify(message, level);
   };
@@ -155,6 +151,17 @@ export async function handleGlobalToolCall(
     });
     activeWidgetCleanup = cleanup;
   };
+  let prompts: Prompts;
+  try {
+    prompts = await loadPrompts();
+  } catch (error) {
+    if (!isCurrent()) return expiredDecision;
+    const detail = error instanceof Error ? error.message : String(error);
+    notify(`⛔ pi-jev-guard: BLOCKED\nFailed to load prompts: ${detail}`, "error");
+    return { block: true, reason: `Tool call blocked: failed to load prompts (${detail}).` };
+  }
+  if (!isCurrent()) return expiredDecision;
+  const classifierContext = buildDangerContext(event.toolName, event.input, prompts);
   const model = ctx.modelRegistry.getModelOfType("classifier", MODEL_PROVIDER, MODEL_ID);
   if (!model) {
     const reason = `Tool call blocked: classifier ${MODEL_PROVIDER}/${MODEL_ID} is unavailable.`;
@@ -235,9 +242,65 @@ export async function handleGlobalToolCall(
 }
 
 export default function (pi: ExtensionAPI) {
-  pi.on("session_start", async () => {
+  pi.registerCommand?.("jev-guard-config", {
+    description: "Edit jev-guard classifier prompts",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        ctx.ui.notify("pi-jev-guard: interactive UI is unavailable for prompt editing.", "error");
+        return;
+      }
+      try {
+        await ensurePrompts();
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify(`pi-jev-guard: failed to set up prompts: ${detail}`, "error");
+        return;
+      }
+
+      while (true) {
+        let selected: string | undefined;
+        try {
+          selected = await ctx.ui.select("Select a prompt to edit", [...promptFiles]);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(`pi-jev-guard: prompt selection failed: ${detail}`, "error");
+          return;
+        }
+        if (selected === undefined) return;
+        if (!promptFiles.includes(selected as PromptFile)) {
+          ctx.ui.notify("pi-jev-guard: unknown prompt selected.", "error");
+          return;
+        }
+        try {
+          const file = selected as PromptFile;
+          const content = await readPrompt(file);
+          const edited = await ctx.ui.editor(`Edit ${file}`, content);
+          if (edited === undefined) continue;
+          if (!edited.trim()) {
+            ctx.ui.notify("pi-jev-guard: prompt cannot be empty.", "warning");
+            continue;
+          }
+          await savePrompt(file, edited);
+          ctx.ui.notify(`pi-jev-guard: saved ${file}.`, "info");
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(`pi-jev-guard: prompt edit failed: ${detail}`, "error");
+        }
+      }
+    },
+  });
+  pi.on("session_start", async (_event, ctx) => {
     cleanupSession();
     sessionActive = true;
+    const generation = sessionGeneration;
+    try {
+      await ensurePrompts();
+    } catch (error) {
+      if (sessionActive && generation === sessionGeneration && ctx.hasUI) {
+        const detail = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify(`pi-jev-guard: failed to set up prompts: ${detail}`, "error");
+      }
+    }
   });
   pi.on("session_shutdown", async () => {
     cleanupSession();

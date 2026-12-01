@@ -1,4 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const renameMockControl = vi.hoisted(() => ({ rejectNext: false }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      if (renameMockControl.rejectNext) {
+        renameMockControl.rejectNext = false;
+        throw new Error("simulated save failure");
+      }
+      return actual.rename(...args);
+    },
+  };
+});
 
 vi.mock("@earendil-works/pi-tui", () => ({
   matchesKey: (input: unknown, key: string) => input === key,
@@ -21,6 +40,8 @@ function setup(options: {
   hasUI?: boolean;
   mode?: string;
   approved?: boolean;
+  select?: (title: string, options: string[]) => string | undefined | Promise<string | undefined>;
+  editor?: (title: string, prefill: string) => string | undefined | Promise<string | undefined>;
 } = {}) {
   const model = options.model === undefined ? { provider: "typesafe", id: "jev-latest" } : options.model;
   const classifyCalls: any[] = [];
@@ -45,6 +66,8 @@ function setup(options: {
     ui: {
       confirm: async (...args: any[]) => (confirms.push(args), options.approved ?? false),
       notify: (...args: any[]) => notifications.push(args),
+      select: options.select ?? (async () => undefined),
+      editor: options.editor ?? (async () => undefined),
       setWidget: (...args: any[]) => widgets.push(args),
       onTerminalInput: (handler: (input: any) => unknown) => {
         terminalInputHandlers.push(handler);
@@ -77,6 +100,252 @@ async function lifecycleGuard() {
 
 const safeCall = { toolName: "bash", input: { command: "git status" } };
 const dangerousCall = { toolName: "bash", input: { command: "rm -rf /tmp/guard-example" } };
+const promptFiles = ["dangerous-instructions.md", "dangerous-true.md", "dangerous-false.md"] as const;
+const rawBundledPrompts = Object.fromEntries(promptFiles.map((file) => [
+  file,
+  readFileSync(new URL(`../prompts/${file}`, import.meta.url), "utf8"),
+]));
+const bundledPrompts = Object.fromEntries(promptFiles.map((file) => [
+  file,
+  rawBundledPrompts[file].replace(/\r?\n$/, ""),
+]));
+let temporaryRoot: string;
+let agentDir: string;
+let previousAgentDir: string | undefined;
+
+beforeEach(() => {
+  previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  temporaryRoot = mkdtempSync(path.join(os.tmpdir(), "pi-jev-guard-test-"));
+  pointAtFreshAgentDir();
+  const directory = configuredPromptDir();
+  mkdirSync(directory, { recursive: true });
+  for (const file of promptFiles) writeFileSync(path.join(directory, file), bundledPrompts[file]);
+});
+afterEach(() => {
+  renameMockControl.rejectNext = false;
+  vi.restoreAllMocks();
+  if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  rmSync(temporaryRoot, { recursive: true, force: true });
+});
+
+function pointAtFreshAgentDir() {
+  agentDir = path.join(temporaryRoot, `agent-${Math.random().toString(16).slice(2)}`);
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  return agentDir;
+}
+
+function configuredPromptDir() {
+  return path.join(agentDir, "jev-guard");
+}
+
+describe("prompt configuration", () => {
+  beforeEach(() => {
+    pointAtFreshAgentDir();
+    const directory = configuredPromptDir();
+    mkdirSync(directory, { recursive: true });
+    for (const file of promptFiles) writeFileSync(path.join(directory, file), bundledPrompts[file]);
+  });
+
+  async function registerWithCommands() {
+    const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown>>();
+    const commands = new Map<string, any>();
+    extension({
+      on: (name: string, handler: (event: any, ctx: any) => Promise<unknown>) => handlers.set(name, handler),
+      registerTool: () => {},
+      registerCommand: (name: string, command: any) => commands.set(name, command),
+    } as any);
+    return { handlers, commands };
+  }
+
+  it("creates all three bundled prompt files at session start", async () => {
+    pointAtFreshAgentDir();
+    const { handlers } = await registerWithCommands();
+    await handlers.get("session_start")!({}, setup().ctx);
+
+    for (const file of promptFiles) {
+      expect(readFileSync(path.join(configuredPromptDir(), file), "utf8")).toBe(rawBundledPrompts[file]);
+    }
+  });
+
+  it("copies defaults only to missing prompt files and preserves existing content", async () => {
+    pointAtFreshAgentDir();
+    const directory = configuredPromptDir();
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(path.join(directory, promptFiles[0]), "custom instructions\n");
+    const { handlers } = await registerWithCommands();
+    await handlers.get("session_start")!({}, setup().ctx);
+
+    expect(readFileSync(path.join(directory, promptFiles[0]), "utf8")).toBe("custom instructions\n");
+    for (const file of promptFiles.slice(1)) {
+      expect(readFileSync(path.join(directory, file), "utf8")).toBe(rawBundledPrompts[file]);
+    }
+  });
+
+  it("uses all current prompt contents for every assessment, including edits after initialization", async () => {
+    const { handlers } = await registerWithCommands();
+    const { ctx, classifyCalls } = setup();
+    await handlers.get("session_start")!({}, ctx);
+    const event = { toolName: "bash", input: { command: "git status" } };
+    await handlers.get("tool_call")!(event, ctx);
+    const firstContext = classifyCalls.find((call) => call.classify)?.classify[1];
+    expect(firstContext.questions.dangerous).toMatchObject({
+      instructions: bundledPrompts[promptFiles[0]],
+      criteria: { true: bundledPrompts[promptFiles[1]], false: bundledPrompts[promptFiles[2]] },
+    });
+
+    const edited = { instructions: "changed instructions\n", dangerousTrue: "changed true\n", dangerousFalse: "changed false\n" };
+    writeFileSync(path.join(configuredPromptDir(), promptFiles[0]), edited.instructions);
+    writeFileSync(path.join(configuredPromptDir(), promptFiles[1]), edited.dangerousTrue);
+    writeFileSync(path.join(configuredPromptDir(), promptFiles[2]), edited.dangerousFalse);
+    await handlers.get("tool_call")!(event, ctx);
+    const contexts = classifyCalls.filter((call) => call.classify).map((call) => call.classify[1]);
+    expect(contexts[1].questions.dangerous).toMatchObject({
+      instructions: "changed instructions",
+      criteria: { true: "changed true", false: "changed false" },
+    });
+  });
+
+  it("blocks and notifies without classifying when prompt setup fails", async () => {
+    pointAtFreshAgentDir();
+    rmSync(agentDir, { recursive: true, force: true });
+    writeFileSync(agentDir, "not a directory");
+    const { handlers } = await registerWithCommands();
+    const { ctx, classifyCalls, notifications } = setup();
+
+    await expect(handlers.get("tool_call")!(safeCall, ctx)).resolves.toMatchObject({ block: true });
+    expect(classifyCalls.filter((call) => call.classify)).toHaveLength(0);
+    expect(notifications.some(([message, level]) => level === "error" && String(message).includes("prompt"))).toBe(true);
+  });
+
+  it("blocks and notifies without classifying when a configured prompt cannot be read", async () => {
+    const { handlers } = await registerWithCommands();
+    const promptPath = path.join(configuredPromptDir(), promptFiles[1]);
+    rmSync(promptPath);
+    mkdirSync(promptPath);
+    const { ctx, classifyCalls, notifications } = setup();
+
+    await expect(handlers.get("tool_call")!(safeCall, ctx)).resolves.toMatchObject({ block: true });
+    expect(classifyCalls.filter((call) => call.classify)).toHaveLength(0);
+    expect(notifications.some(([message, level]) => level === "error" && String(message).includes("prompt"))).toBe(true);
+  });
+
+  it("returns a failed user_bash result when prompt loading fails", async () => {
+    const { handlers } = await registerWithCommands();
+    const promptPath = path.join(configuredPromptDir(), promptFiles[2]);
+    rmSync(promptPath);
+    mkdirSync(promptPath);
+    const { ctx, classifyCalls } = setup();
+
+    await expect(handlers.get("user_bash")!({ command: "git status", cwd: "/workspace" }, ctx)).resolves.toMatchObject({
+      result: { exitCode: 1, output: expect.stringMatching(/prompt|blocked/i) },
+    });
+    expect(classifyCalls.filter((call) => call.classify)).toHaveLength(0);
+  });
+
+  it("builds classifier criteria from the three supplied prompt strings", () => {
+    const prompts = { instructions: "instructions", dangerousTrue: "danger when true", dangerousFalse: "safe when false" };
+    const context = buildDangerContext("bash", { command: "pwd" }, prompts);
+    expect(context.questions.dangerous).toMatchObject({
+      instructions: prompts.instructions,
+      criteria: { true: prompts.dangerousTrue, false: prompts.dangerousFalse },
+    });
+  });
+
+  it("registers the config command and saves each selected prompt using its current text", async () => {
+    const selected = [...promptFiles, undefined];
+    const expectedEdits = ["new instructions", "new true", "new false"];
+    const edited = [...expectedEdits];
+    const selectCalls: any[] = [];
+    const editorCalls: any[] = [];
+    const { commands } = await registerWithCommands();
+    expect(commands.has("jev-guard-config")).toBe(true);
+    const { ctx, notifications } = setup({
+      select: async (title, options) => {
+        selectCalls.push([title, options]);
+        return selected.shift();
+      },
+      editor: async (title, prefill) => {
+        editorCalls.push([title, prefill]);
+        return edited.shift();
+      },
+    });
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(selectCalls).toHaveLength(4);
+    expect(selectCalls[0][1]).toEqual([...promptFiles]);
+    expect(editorCalls.map(([, prefill]) => prefill)).toEqual(promptFiles.map((file) => bundledPrompts[file]));
+    expect(promptFiles.map((file) => readFileSync(path.join(configuredPromptDir(), file), "utf8"))).toEqual(expectedEdits);
+    expect(notifications.some(([message]) => String(message).match(/saved/i))).toBe(true);
+  });
+
+  it("keeps a prompt unchanged after editor cancellation and returns to selection", async () => {
+    const selections = [promptFiles[0], undefined];
+    let selectCount = 0;
+    const { commands } = await registerWithCommands();
+    const { ctx } = setup({ select: async () => (selectCount++, selections.shift()), editor: async () => undefined });
+    const original = readFileSync(path.join(configuredPromptDir(), promptFiles[0]), "utf8");
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(selectCount).toBe(2);
+    expect(readFileSync(path.join(configuredPromptDir(), promptFiles[0]), "utf8")).toBe(original);
+  });
+
+  it("rejects blank edits, keeps the prompt unchanged, and returns to selection", async () => {
+    const selections = [promptFiles[1], undefined];
+    const select = vi.fn(async () => selections.shift());
+    const { commands } = await registerWithCommands();
+    const { ctx, notifications } = setup({ select, editor: async () => " \n\t " });
+    const target = path.join(configuredPromptDir(), promptFiles[1]);
+    const original = readFileSync(target, "utf8");
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(readFileSync(target, "utf8")).toBe(original);
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(notifications.some(([message, level]) => level === "warning" && String(message).match(/empty|blank/i))).toBe(true);
+  });
+
+  it("reports save errors, preserves the prompt, and returns to selection", async () => {
+    const selections = [promptFiles[2], undefined];
+    const select = vi.fn(async () => selections.shift());
+    const { commands } = await registerWithCommands();
+    const { ctx, notifications } = setup({ select, editor: async () => "new content" });
+    const target = path.join(configuredPromptDir(), promptFiles[2]);
+    const original = readFileSync(target, "utf8");
+    renameMockControl.rejectNext = true;
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(readFileSync(target, "utf8")).toBe(original);
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(notifications.some(([message, level]) => level === "error" && String(message).includes("simulated save failure"))).toBe(true);
+  });
+
+  it("exits cleanly when selection is cancelled", async () => {
+    const select = vi.fn(async () => undefined);
+    const { commands } = await registerWithCommands();
+    await commands.get("jev-guard-config").handler("", setup({ select }).ctx);
+    expect(select).toHaveBeenCalledOnce();
+  });
+
+  it("reports unavailable UI and exits without modifying prompt files", async () => {
+    const { commands } = await registerWithCommands();
+    const select = vi.fn(async () => undefined);
+    const editor = vi.fn(async () => undefined);
+    const { ctx, notifications } = setup({ hasUI: false, select, editor });
+    const originals = promptFiles.map((file) => readFileSync(path.join(configuredPromptDir(), file), "utf8"));
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(select).not.toHaveBeenCalled();
+    expect(editor).not.toHaveBeenCalled();
+    expect(promptFiles.map((file) => readFileSync(path.join(configuredPromptDir(), file), "utf8"))).toEqual(originals);
+    expect(notifications.some(([message]) => String(message).match(/interactive|UI/i))).toBe(true);
+  });
+});
 
 describe("global guard session lifecycle", () => {
   beforeEach(() => vi.useFakeTimers());
