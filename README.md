@@ -18,8 +18,8 @@ threshold run normally, with a small widget showing the score.
   Ctrl+Shift+G toggles the expanded view.
 - Danger score > 0.60 → a confirmation prompt is shown. If the user declines,
   dismisses, or no UI is available, the call is **blocked**.
-- Fail-closed: classifier unavailable, assessment error, invalid response, or
-  a shut-down session all result in a block.
+- Fail-closed: prompt setup or read failure, classifier unavailable, assessment
+  error, invalid response, or a shut-down session all result in a block.
 - Classifier usage is recorded in the session (`guard` / `Tools` / "Command
   classifier") but never affects the decision.
 
@@ -28,6 +28,25 @@ threshold run normally, with a small widget showing the score.
 ```bash
 pi install npm:@marclefrancois/pi-jev-guard
 ```
+
+## Customizing classifier prompts
+
+The guard stores prompts in `<agent-dir>/jev-guard/`, under Pi's configured
+agent directory (including `PI_CODING_AGENT_DIR`):
+
+- `dangerous-instructions.md`
+- `dangerous-true.md`
+- `dangerous-false.md`
+
+At session start, missing files are copied from the bundled defaults. Existing
+files are never overwritten during setup. The guard reads all three files for
+each assessment, so edits apply to the next classification without restarting.
+If the prompts cannot be set up or read, the guard blocks the call.
+
+Run `/jev-guard-config` in an interactive session to select a prompt and edit
+its current contents. After saving, cancelling the editor, or rejecting a blank
+edit, the selector opens again; cancel the selector to exit. You can also edit
+the files directly.
 
 ## Development
 
