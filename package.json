@@ -19,6 +19,9 @@
     "url": "https://github.com/marclefrancois/pi-jev-guard/issues"
   },
   "homepage": "https://github.com/marclefrancois/pi-jev-guard#readme",
+  "publishConfig": {
+    "access": "public"
+  },
   "pi": {
     "extensions": [
       "./index.ts"
