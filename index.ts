@@ -1,10 +1,17 @@
 import type { ClassifierContext, ClassifierResult } from "@earendil-works/pi-ai";
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, SessionManager, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { FORRA_SYSTEM_ONE_PROVIDER, forraSystemOneProviderConfig } from "./forra-system-one.ts";
+import {
+  formatModelReference,
+  loadClassifierModel,
+  saveClassifierModel,
+  type ClassifierModelReference,
+} from "./model-config.ts";
 import { ensurePrompts, loadPrompts, promptFiles, readPrompt, savePrompt, type PromptFile, type Prompts } from "./prompt-config.ts";
 
-const MODEL_PROVIDER = "typesafe";
-const MODEL_ID = "jev-latest";
+const CLASSIFIER_MODEL_MENU_ITEM = "Classifier model";
 const DANGER_THRESHOLD = 0.6;
 const WIDGET_KEY = "pi-jev-guard";
 const CTRL_G_REPEAT_DELAY_MS = 300;
@@ -161,11 +168,22 @@ export async function handleGlobalToolCall(
     return { block: true, reason: `Tool call blocked: failed to load prompts (${detail}).` };
   }
   if (!isCurrent()) return expiredDecision;
+  let modelReference: ClassifierModelReference;
+  try {
+    modelReference = await loadClassifierModel();
+  } catch (error) {
+    if (!isCurrent()) return expiredDecision;
+    const detail = error instanceof Error ? error.message : String(error);
+    notify(`⛔ pi-jev-guard: BLOCKED\nFailed to load config: ${detail}`, "error");
+    return { block: true, reason: `Tool call blocked: failed to load config (${detail}).` };
+  }
+  if (!isCurrent()) return expiredDecision;
   const classifierContext = buildDangerContext(event.toolName, event.input, prompts);
-  const model = ctx.modelRegistry.getModelOfType("classifier", MODEL_PROVIDER, MODEL_ID);
+  const modelName = formatModelReference(modelReference);
+  const model = ctx.modelRegistry.getModelOfType("classifier", modelReference.provider, modelReference.id);
   if (!model) {
-    const reason = `Tool call blocked: classifier ${MODEL_PROVIDER}/${MODEL_ID} is unavailable.`;
-    notify(`⛔ pi-jev-guard: BLOCKED\nJEV result: classifier unavailable (${MODEL_PROVIDER}/${MODEL_ID}).`, "error");
+    const reason = `Tool call blocked: classifier ${modelName} is unavailable.`;
+    notify(`⛔ pi-jev-guard: BLOCKED\nJEV result: classifier unavailable (${modelName}).`, "error");
     return { block: true, reason };
   }
 
@@ -241,9 +259,29 @@ export async function handleGlobalToolCall(
   return { block: true, reason: `Tool call blocked: user declined or dismissed the danger confirmation (${percent}%).` };
 }
 
+async function selectClassifierModel(ctx: ExtensionCommandContext): Promise<void> {
+  const current = formatModelReference(await loadClassifierModel());
+  const available = await ctx.modelRegistry.getAvailableOfType("classifier");
+  if (available.length === 0) {
+    ctx.ui.notify("pi-jev-guard: no decision model has credentials.", "warning");
+    return;
+  }
+  const options = available.map(formatModelReference);
+  const selected = await ctx.ui.select(`Select the classifier model (current: ${current})`, options);
+  if (selected === undefined) return;
+  const model = available.find((entry) => formatModelReference(entry) === selected);
+  if (!model) {
+    ctx.ui.notify("pi-jev-guard: unknown classifier model selected.", "error");
+    return;
+  }
+  await saveClassifierModel(model);
+  ctx.ui.notify(`pi-jev-guard: classifier model set to ${selected}.`, "info");
+}
+
 export default function (pi: ExtensionAPI) {
+  pi.registerProvider?.(FORRA_SYSTEM_ONE_PROVIDER, forraSystemOneProviderConfig());
   pi.registerCommand?.("jev-guard-config", {
-    description: "Edit jev-guard classifier prompts",
+    description: "Select the jev-guard classifier model and edit its prompts",
     handler: async (_args, ctx) => {
       if (!ctx.hasUI) {
         ctx.ui.notify("pi-jev-guard: interactive UI is unavailable for prompt editing.", "error");
@@ -260,13 +298,22 @@ export default function (pi: ExtensionAPI) {
       while (true) {
         let selected: string | undefined;
         try {
-          selected = await ctx.ui.select("Select a prompt to edit", [...promptFiles]);
+          selected = await ctx.ui.select("Select a setting to edit", [CLASSIFIER_MODEL_MENU_ITEM, ...promptFiles]);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           ctx.ui.notify(`pi-jev-guard: prompt selection failed: ${detail}`, "error");
           return;
         }
         if (selected === undefined) return;
+        if (selected === CLASSIFIER_MODEL_MENU_ITEM) {
+          try {
+            await selectClassifierModel(ctx);
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            ctx.ui.notify(`pi-jev-guard: classifier model selection failed: ${detail}`, "error");
+          }
+          continue;
+        }
         if (!promptFiles.includes(selected as PromptFile)) {
           ctx.ui.notify("pi-jev-guard: unknown prompt selected.", "error");
           return;

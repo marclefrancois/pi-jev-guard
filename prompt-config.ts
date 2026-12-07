@@ -17,12 +17,12 @@ export type Prompts = {
   dangerousFalse: string;
 };
 
-function promptDir(): string {
+export function guardDir(): string {
   return path.join(getAgentDir(), "jev-guard");
 }
 
 export async function ensurePrompts(): Promise<void> {
-  const directory = promptDir();
+  const directory = guardDir();
   await fs.mkdir(directory, { recursive: true });
   for (const file of promptFiles) {
     try {
@@ -34,7 +34,7 @@ export async function ensurePrompts(): Promise<void> {
 }
 
 export async function readPrompt(file: PromptFile): Promise<string> {
-  return fs.readFile(path.join(promptDir(), file), "utf8");
+  return fs.readFile(path.join(guardDir(), file), "utf8");
 }
 
 export async function loadPrompts(): Promise<Prompts> {
@@ -50,7 +50,12 @@ export async function loadPrompts(): Promise<Prompts> {
 
 export async function savePrompt(file: PromptFile, content: string): Promise<void> {
   if (!content.trim()) throw new Error("Prompt content cannot be empty.");
-  const directory = promptDir();
+  await writeGuardFile(file, content);
+}
+
+export async function writeGuardFile(file: string, content: string): Promise<void> {
+  const directory = guardDir();
+  await fs.mkdir(directory, { recursive: true });
   const temporary = path.join(directory, `.${file}.${randomUUID()}.tmp`);
   let handle: fs.FileHandle | undefined;
   let created = false;
