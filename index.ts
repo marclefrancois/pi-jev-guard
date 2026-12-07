@@ -2,7 +2,7 @@ import type { ClassifierContext, ClassifierResult } from "@earendil-works/pi-ai"
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, SessionManager, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { FORRA_SYSTEM_ONE_PROVIDER, forraSystemOneProviderConfig } from "./forra-system-one.ts";
+import { createForraSystemOneProvider } from "./forra-system-one.ts";
 import {
   formatModelReference,
   loadClassifierModel,
@@ -207,7 +207,8 @@ export async function handleGlobalToolCall(
   const probability = classifierProbability(result);
   if (probability === undefined) {
     notify(`⛔ pi-jev-guard: BLOCKED\nJEV response:\n${JSON.stringify(result, null, 2)}\nDecision: invalid assessment; block.`, "error");
-    return { block: true, reason: "Tool call blocked: danger assessment returned no valid result." };
+    const detail = result.errorMessage ? ` (${result.errorMessage})` : "";
+    return { block: true, reason: `Tool call blocked: danger assessment returned no valid result${detail}.` };
   }
 
   const percent = Math.round(probability * 100);
@@ -279,7 +280,7 @@ async function selectClassifierModel(ctx: ExtensionCommandContext): Promise<void
 }
 
 export default function (pi: ExtensionAPI) {
-  pi.registerProvider?.(FORRA_SYSTEM_ONE_PROVIDER, forraSystemOneProviderConfig());
+  pi.registerProvider?.(createForraSystemOneProvider());
   pi.registerCommand?.("jev-guard-config", {
     description: "Select the jev-guard classifier model and edit its prompts",
     handler: async (_args, ctx) => {
