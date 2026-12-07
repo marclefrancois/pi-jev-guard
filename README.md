@@ -2,8 +2,8 @@
 
 A fail-closed danger-confirmation guard for Pi tool calls.
 
-Every tool call (and every user shell command) is assessed by the
-`typesafe/jev-latest` classifier before it runs. Calls scoring above the
+Every tool call (and every user shell command) is assessed by a decision
+model (by default `typesafe/jev-latest`) before it runs. Calls scoring above the
 0.60 danger threshold require explicit confirmation. Calls at or below the
 threshold run normally, with a small widget showing the score.
 
@@ -18,7 +18,7 @@ threshold run normally, with a small widget showing the score.
   Ctrl+Shift+G toggles the expanded view.
 - Danger score > 0.60 → a confirmation prompt is shown. If the user declines,
   dismisses, or no UI is available, the call is **blocked**.
-- Fail-closed: prompt setup or read failure, classifier unavailable, assessment
+- Fail-closed: prompt setup or read failure, invalid `config.json`, classifier unavailable, assessment
   error, invalid response, or a shut-down session all result in a block.
 - Classifier usage is recorded in the session (`guard` / `Tools` / "Command
   classifier") but never affects the decision.
@@ -28,6 +28,36 @@ threshold run normally, with a small widget showing the score.
 ```bash
 pi install npm:@marclefrancois/pi-jev-guard
 ```
+
+## Selecting the classifier model
+
+The guard reads the classifier model from `<agent-dir>/jev-guard/config.json`:
+
+```json
+{ "model": "forra-system-one/jev-latest" }
+```
+
+The value is `<provider>/<model-id>`. If the file or the `model` field is
+missing, the guard uses `typesafe/jev-latest`. The guard reads the file for
+each assessment. If the file is invalid, the selected model does not exist, or
+it has no credentials, the guard blocks the call.
+
+In `/jev-guard-config`, select **Classifier model** to pick one of the decision
+models that have credentials.
+
+### Forra System One
+
+The extension registers the `forra-system-one` provider with the `jev-latest`
+model. It calls `POST https://interne.scout.mirego.com/api/system-one/predict`.
+Put a Forra API token that has access to `/api/system-one/*` in
+`<agent-dir>/auth.json`:
+
+```json
+"forra-system-one": { "type": "api_key", "key": "<token>" }
+```
+
+This provider is temporary. When Forra serves `/api/system-one/systemone`, a
+`models.json` entry with `"api": "typesafe-system-one"` replaces it.
 
 ## Customizing classifier prompts
 
