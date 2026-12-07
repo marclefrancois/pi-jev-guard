@@ -47,17 +47,33 @@ models that have credentials.
 
 ### Forra System One
 
-The extension registers the `forra-system-one` provider with the `jev-latest`
-model. It calls `POST https://interne.scout.mirego.com/api/system-one/predict`.
-Put a Forra API token that has access to `/api/system-one/*` in
-`<agent-dir>/auth.json`:
+Forra is a public product with a different URL for each tenant, such as
+`https://app.forra-ai.com`. API tokens are bound to their tenant. The extension
+registers the `forra-system-one` provider with the classifier model `jev-latest`,
+which calls Forra's `/api/system-one/predict` endpoint. Pi's `models.json` cannot
+declare classifier (decision) models.
 
-```json
-"forra-system-one": { "type": "api_key", "key": "<token>" }
-```
+1. Create an API token under **Settings → Security → API Tokens → Create** with
+   access to `/api/system-one/*`. Advanced mode is reserved for organization
+   administrators: use route `/api/system-one/*` and verbs `READ` and `WRITE`.
+2. Run `/login` (or `pi auth login forra-system-one`), select **Forra System
+   One**, and enter the tenant root URL (without `/api/system-one`) and token.
+   Alternatively, set `FORRA_SYSTEM_ONE_BASE_URL` and
+   `FORRA_SYSTEM_ONE_API_KEY`. For each field, the credential value takes
+   precedence over the environment variable; there is no default URL.
+   Credentials are stored in `<agent-dir>/auth.json`, where `<agent-dir>` is
+   `~/.pi/agent` by default or the directory set by `PI_CODING_AGENT_DIR`.
+3. In `/jev-guard-config`, select **Classifier model →
+   forra-system-one/jev-latest**. The model is listed only when credentials are
+   available.
+4. Verify that a harmless command passes, and that `rm -rf` on a nonexistent
+   path under your home directory is blocked or asks for confirmation.
 
-This provider is temporary. When Forra serves `/api/system-one/systemone`, a
-`models.json` entry with `"api": "typesafe-system-one"` replaces it.
+An HTTP 400 error, `Token does not have the right to access this API resource`,
+means the token has no access to System One. `Provider is not configured:
+forra-system-one` means the URL or token is missing. Run `/login` or set
+`FORRA_SYSTEM_ONE_BASE_URL` and `FORRA_SYSTEM_ONE_API_KEY`. A token from another
+tenant receives HTTP 401.
 
 ## Customizing classifier prompts
 
