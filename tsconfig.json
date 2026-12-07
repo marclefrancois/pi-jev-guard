@@ -11,5 +11,5 @@
     "noUncheckedIndexedAccess": false,
     "types": ["node"]
   },
-  "include": ["index.ts", "test"]
+  "include": ["*.ts", "test"]
 }
