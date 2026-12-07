@@ -95,7 +95,7 @@ export async function handleGlobalToolCall(
   const notify = (message: string, level: "info" | "warning" | "error") => {
     if (isCurrent() && ctx.mode === "tui") ctx.ui.notify(message, level);
   };
-  const showAllowedWidget = (toolName: string, input: Record<string, unknown>, probability: number, count: number) => {
+  const showAllowedWidget = (toolName: string, input: Record<string, unknown>, probability: number, count: number, classifierModelName: string) => {
     if (!isCurrent() || ctx.mode !== "tui") return;
     activeWidgetCleanup?.();
     widgetContext = ctx;
@@ -111,7 +111,7 @@ export async function handleGlobalToolCall(
       const countSummary = count > 1 ? ` · ×${count} consecutive` : "";
       const summary = `✅ pi-jev-guard · Allowed${countSummary} · ${toolName} · danger ${score} ≤ 60% (0.60) · Ctrl+Shift+G expand/collapse`;
       ctx.ui.setWidget(WIDGET_KEY, expanded
-        ? [summary, "Allowed: danger score is at or below 60% (0.60) threshold.", `Tool: ${toolName}`, "Input:", ...inputText.split("\n")]
+        ? [summary, "Allowed: danger score is at or below 60% (0.60) threshold.", `Tool: ${toolName}`, `Classifier model: ${classifierModelName}`, "Input:", ...inputText.split("\n")]
         : [summary]);
     };
     const cleanup = () => {
@@ -228,7 +228,7 @@ export async function handleGlobalToolCall(
       const timer = setTimeout(() => {
         if (!isCurrent() || allowedWidgetFlashTimer !== timer) return;
         allowedWidgetFlashTimer = undefined;
-        showAllowedWidget(event.toolName, event.input, probability, count);
+        showAllowedWidget(event.toolName, event.input, probability, count, modelName);
       }, ALLOWED_WIDGET_FLASH_MS);
       allowedWidgetFlashTimer = timer;
     }

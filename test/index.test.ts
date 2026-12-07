@@ -797,6 +797,7 @@ describe("global danger guard", () => {
     const expandedWidgetText = JSON.stringify(widgets[2]);
     expect(expandedWidgetText).toContain("pwd");
     expect(expandedWidgetText).toContain("/workspace");
+    expect(expandedWidgetText).toContain("Classifier model: typesafe/jev-latest");
     expect(expandedWidgetText).toContain("Input:");
 
     vi.advanceTimersByTime(1_000);
