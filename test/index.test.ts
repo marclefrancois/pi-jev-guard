@@ -43,6 +43,7 @@ function setup(options: {
   approved?: boolean;
   select?: (title: string, options: string[]) => string | undefined | Promise<string | undefined>;
   editor?: (title: string, prefill: string) => string | undefined | Promise<string | undefined>;
+  input?: (...args: any[]) => string | undefined | Promise<string | undefined>;
 } = {}) {
   const model = options.model === undefined ? { provider: "typesafe", id: "jev-latest" } : options.model;
   const classifyCalls: any[] = [];
@@ -70,6 +71,7 @@ function setup(options: {
       notify: (...args: any[]) => notifications.push(args),
       select: options.select ?? (async () => undefined),
       editor: options.editor ?? (async () => undefined),
+      input: options.input ?? (async () => undefined),
       setWidget: (...args: any[]) => widgets.push(args),
       onTerminalInput: (handler: (input: any) => unknown) => {
         terminalInputHandlers.push(handler);
@@ -276,10 +278,79 @@ describe("prompt configuration", () => {
     await commands.get("jev-guard-config").handler("", ctx);
 
     expect(selectCalls).toHaveLength(4);
-    expect(selectCalls[0][1]).toEqual(["Classifier model", ...promptFiles]);
+    expect(selectCalls[0][1]).toEqual(["Classifier model", "Danger threshold", ...promptFiles]);
     expect(editorCalls.map(([, prefill]) => prefill)).toEqual(promptFiles.map((file) => bundledPrompts[file]));
     expect(promptFiles.map((file) => readFileSync(path.join(configuredPromptDir(), file), "utf8"))).toEqual(expectedEdits);
     expect(notifications.some(([message]) => String(message).match(/saved/i))).toBe(true);
+  });
+
+  it("saves a numeric danger threshold, preserves the classifier model, and returns to selection", async () => {
+    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ model: "typesafe/jev-latest" }));
+    const selections = ["Danger threshold", undefined];
+    const selectCalls: any[] = [];
+    const inputCalls: any[] = [];
+    const { commands } = await registerWithCommands();
+    const { ctx, notifications } = setup({
+      select: async (title, options) => (selectCalls.push([title, options]), selections.shift()),
+      input: async (...args) => (inputCalls.push(args), "0.8"),
+    });
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(selectCalls[0][1]).toEqual(["Classifier model", "Danger threshold", ...promptFiles]);
+    expect(inputCalls).toHaveLength(1);
+    expect(String(inputCalls[0][0])).toMatch(/0\.6/i);
+    expect(JSON.parse(readFileSync(path.join(configuredPromptDir(), "config.json"), "utf8"))).toEqual({
+      model: "typesafe/jev-latest",
+      dangerThreshold: 0.8,
+    });
+    expect(notifications.some(([message]) => String(message).match(/0\.8.*saved|saved.*0\.8/i))).toBe(true);
+  });
+
+  it.each(["abc", "1.5", ""]) ("warns and does not save an invalid danger threshold %j", async (value) => {
+    const configPath = path.join(configuredPromptDir(), "config.json");
+    const original = JSON.stringify({ model: "typesafe/jev-latest", dangerThreshold: 0.4 });
+    writeFileSync(configPath, original);
+    const selections = ["Danger threshold", undefined];
+    const { commands } = await registerWithCommands();
+    const { ctx, notifications } = setup({
+      select: async () => selections.shift(),
+      input: async () => value,
+    });
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+    expect(notifications.some(([, level]) => level === "warning")).toBe(true);
+  });
+
+  it.each(["0", "1"]) ("accepts danger threshold boundary %s", async (value) => {
+    const selections = ["Danger threshold", undefined];
+    const { commands } = await registerWithCommands();
+    const { ctx } = setup({ select: async () => selections.shift(), input: async () => value });
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(JSON.parse(readFileSync(path.join(configuredPromptDir(), "config.json"), "utf8"))).toMatchObject({
+      dangerThreshold: Number(value),
+    });
+  });
+
+  it("returns to selection silently when danger threshold input is cancelled", async () => {
+    const configPath = path.join(configuredPromptDir(), "config.json");
+    const original = JSON.stringify({ dangerThreshold: 0.4 });
+    writeFileSync(configPath, original);
+    const selections = ["Danger threshold", undefined];
+    const { commands } = await registerWithCommands();
+    const { ctx, notifications } = setup({
+      select: async () => selections.shift(),
+      input: async () => undefined,
+    });
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+    expect(notifications).toHaveLength(0);
   });
 
   it("keeps a prompt unchanged after editor cancellation and returns to selection", async () => {
@@ -334,6 +405,7 @@ describe("prompt configuration", () => {
   });
 
   it("saves the classifier model selected from available decision models and returns to selection", async () => {
+    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ dangerThreshold: 0.3 }));
     const menuSelections = ["Classifier model", undefined];
     const selectCalls: any[] = [];
     const { commands } = await registerWithCommands();
@@ -356,6 +428,7 @@ describe("prompt configuration", () => {
     expect(selectCalls[1][1]).toEqual(["typesafe/jev-latest", "other-provider/other-model"]);
     expect(JSON.parse(readFileSync(path.join(configuredPromptDir(), "config.json"), "utf8"))).toEqual({
       model: "other-provider/other-model",
+      dangerThreshold: 0.3,
     });
     expect(notifications.some(([message]) => String(message).includes("other-provider/other-model"))).toBe(true);
   });
@@ -445,6 +518,9 @@ describe("classifier model selection", () => {
     ["invalid JSON", "{"],
     ["a model without a provider", JSON.stringify({ model: "jev-latest" })],
     ["a non-string model", JSON.stringify({ model: 42 })],
+    ["a danger threshold below zero", JSON.stringify({ dangerThreshold: -0.1 })],
+    ["a danger threshold above one", JSON.stringify({ dangerThreshold: 1.1 })],
+    ["a non-numeric danger threshold", JSON.stringify({ dangerThreshold: "0.3" })],
   ])("blocks without classifying when config.json has %s", async (_case, content) => {
     writeFileSync(path.join(configuredPromptDir(), "config.json"), content);
     const { ctx, classifyCalls, notifications } = setup();
@@ -913,6 +989,70 @@ describe("global danger guard", () => {
     expect(dangerousQuestion.criteria.true).toMatch(/even inside a worktree/i);
     expect(dangerousQuestion.criteria.false).toMatch(/file deletion \(including rm\)/i);
     expect(dangerousQuestion.criteria.false).toMatch(/safe merely because it targets a worktree/i);
+  });
+
+  it("uses the configured danger threshold for confirmation and displays it as a percent and decimal", async () => {
+    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ dangerThreshold: 0.3 }));
+    const { ctx, confirms } = setup({ result: classifierResult(0.4) });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toMatchObject({ block: true });
+
+    expect(confirms).toHaveLength(1);
+    expect(String(confirms[0][1])).toContain("0.4");
+    expect(String(confirms[0][1])).toMatch(/30%/);
+    expect(String(confirms[0][1])).toContain("0.30");
+  });
+
+  it("allows a score equal to the configured danger threshold", async () => {
+    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ dangerThreshold: 0.3 }));
+    const { ctx, confirms } = setup({ result: classifierResult(0.3) });
+
+    await expect(handleGlobalToolCall(safeCall, ctx)).resolves.toBeUndefined();
+    expect(confirms).toHaveLength(0);
+  });
+
+  it("re-reads the configured danger threshold for every tool call", async () => {
+    const configPath = path.join(configuredPromptDir(), "config.json");
+    writeFileSync(configPath, JSON.stringify({ dangerThreshold: 0.3 }));
+    const { ctx, confirms } = setup({ result: classifierResult(0.4) });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toMatchObject({ block: true });
+    writeFileSync(configPath, JSON.stringify({ dangerThreshold: 0.5 }));
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toBeUndefined();
+
+    expect(confirms).toHaveLength(1);
+  });
+
+  it("shows the configured danger threshold in compact and expanded allowed widgets", async () => {
+    vi.useFakeTimers();
+    try {
+      writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ dangerThreshold: 0.3 }));
+      const { ctx, widgets, terminalInputHandlers } = setup({ result: classifierResult(0.1) });
+
+      await handleGlobalToolCall(safeCall, ctx);
+      vi.runOnlyPendingTimers();
+      const compactText = JSON.stringify(widgets.find(([, content]) => content !== undefined));
+      expect(compactText).toMatch(/30%/);
+      expect(compactText).toContain("0.30");
+
+      terminalInputHandlers[0]("ctrl+shift+g");
+      const expandedText = JSON.stringify(widgets.at(-1));
+      expect(expandedText).toMatch(/30%/);
+      expect(expandedText).toContain("0.30");
+    } finally {
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("includes the configured threshold percent in a no-UI block reason", async () => {
+    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ dangerThreshold: 0.3 }));
+    const { ctx } = setup({ result: classifierResult(0.4), hasUI: false });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toMatchObject({
+      block: true,
+      reason: expect.stringMatching(/30%/),
+    });
   });
 
   it("shows a concise technical summary for confirmation above 0.60, without a separate notification", async () => {

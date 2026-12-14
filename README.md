@@ -4,8 +4,9 @@ A fail-closed danger-confirmation guard for Pi tool calls.
 
 Every tool call (and every user shell command) is assessed by a decision
 model (by default `typesafe/jev-latest`) before it runs. Calls scoring above the
-0.60 danger threshold require explicit confirmation. Calls at or below the
-threshold run normally, with a small widget showing the score.
+configured danger threshold (0.60 by default) require explicit confirmation.
+Calls at or below the threshold run normally, with a small widget showing the
+score.
 
 ## How it works
 
@@ -14,10 +15,11 @@ threshold run normally, with a small widget showing the score.
   sent to the classifier as a `bool` question ("could executing this tool call
   cause significant harm...?"). The classifier prompt treats file or directory
   deletion (`rm`, `rm -rf`) as destructive even inside a worktree.
-- Danger score ≤ 0.60 → allowed. A TUI widget shows the score; Ctrl+G /
-  Ctrl+Shift+G toggles the expanded view.
-- Danger score > 0.60 → a confirmation prompt is shown. If the user declines,
-  dismisses, or no UI is available, the call is **blocked**.
+- Danger score ≤ danger threshold (default 0.60) → allowed. A TUI widget shows
+  the score; Ctrl+G / Ctrl+Shift+G toggles the expanded view.
+- Danger score > danger threshold (default 0.60) → a confirmation prompt is
+  shown. If the user declines, dismisses, or no UI is available, the call is
+  **blocked**.
 - Fail-closed: prompt setup or read failure, invalid `config.json`, classifier unavailable, assessment
   error, invalid response, or a shut-down session all result in a block.
 - Classifier usage is recorded in the session (`guard` / `Tools` / "Command
@@ -29,21 +31,29 @@ threshold run normally, with a small widget showing the score.
 pi install npm:@marclefrancois/pi-jev-guard
 ```
 
-## Selecting the classifier model
+## Configuration
 
-The guard reads the classifier model from `<agent-dir>/jev-guard/config.json`:
+The guard reads its settings from `<agent-dir>/jev-guard/config.json`:
 
 ```json
-{ "model": "typesafe/jev-latest" }
+{
+  "model": "typesafe/jev-latest",
+  "dangerThreshold": 0.6
+}
 ```
 
-The value is `<provider>/<model-id>`. If the file or the `model` field is
-missing, the guard uses `typesafe/jev-latest`. The guard reads the file for
-each assessment. If the file is invalid, the selected model does not exist, or
-it has no credentials, the guard blocks the call.
+- `model`: `<provider>/<model-id>`. If the file or the `model` field is missing,
+  the guard uses `typesafe/jev-latest`.
+- `dangerThreshold`: a number between `0` and `1` (inclusive). If the file or
+  the `dangerThreshold` field is missing, the guard uses `0.6`.
+
+The guard reads `config.json` for each assessment. If the file or any configured
+value is invalid, the selected model does not exist, or it has no credentials,
+the guard blocks the call.
 
 In `/jev-guard-config`, select **Classifier model** to pick one of the decision
-models that have credentials.
+models that have credentials, or **Danger threshold** to enter a threshold
+between `0` and `1`.
 
 ### Using a custom TypeSafe System One endpoint
 

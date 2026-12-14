@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Made the danger threshold configurable via `config.json` (`dangerThreshold`, default `0.6`) and the `/jev-guard-config` command.
+
 ## [0.1.0] - 2026-11-26
 
 - Initial public release.
