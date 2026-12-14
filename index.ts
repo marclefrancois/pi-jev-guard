@@ -2,7 +2,6 @@ import type { ClassifierContext, ClassifierResult } from "@earendil-works/pi-ai"
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, SessionManager, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { createForraSystemOneProvider } from "./forra-system-one.ts";
 import {
   formatModelReference,
   loadClassifierModel,
@@ -280,7 +279,6 @@ async function selectClassifierModel(ctx: ExtensionCommandContext): Promise<void
 }
 
 export default function (pi: ExtensionAPI) {
-  pi.registerProvider?.(createForraSystemOneProvider());
   pi.registerCommand?.("jev-guard-config", {
     description: "Select the jev-guard classifier model and edit its prompts",
     handler: async (_args, ctx) => {

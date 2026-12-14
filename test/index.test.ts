@@ -23,9 +23,7 @@ vi.mock("@earendil-works/pi-tui", () => ({
   matchesKey: (input: unknown, key: string) => input === key,
 }));
 
-import { createModels } from "@earendil-works/pi-ai";
 import extension, { buildDangerContext, handleGlobalToolCall } from "../index.ts";
-import { createForraSystemOneProvider } from "../forra-system-one.ts";
 
 function classifierResult(probability: number, extra: Record<string, unknown> = {}) {
   return {
@@ -342,11 +340,11 @@ describe("prompt configuration", () => {
     const { ctx, notifications } = setup({
       availableClassifiers: [
         { provider: "typesafe", id: "jev-latest" },
-        { provider: "forra-system-one", id: "jev-latest" },
+        { provider: "other-provider", id: "other-model" },
       ],
       select: async (title, options) => {
         selectCalls.push([title, options]);
-        if (options.includes("forra-system-one/jev-latest")) return "forra-system-one/jev-latest";
+        if (options.includes("other-provider/other-model")) return "other-provider/other-model";
         return menuSelections.shift();
       },
     });
@@ -355,11 +353,11 @@ describe("prompt configuration", () => {
 
     expect(selectCalls).toHaveLength(3);
     expect(selectCalls[1][0]).toContain("typesafe/jev-latest");
-    expect(selectCalls[1][1]).toEqual(["typesafe/jev-latest", "forra-system-one/jev-latest"]);
+    expect(selectCalls[1][1]).toEqual(["typesafe/jev-latest", "other-provider/other-model"]);
     expect(JSON.parse(readFileSync(path.join(configuredPromptDir(), "config.json"), "utf8"))).toEqual({
-      model: "forra-system-one/jev-latest",
+      model: "other-provider/other-model",
     });
-    expect(notifications.some(([message]) => String(message).includes("forra-system-one/jev-latest"))).toBe(true);
+    expect(notifications.some(([message]) => String(message).includes("other-provider/other-model"))).toBe(true);
   });
 
   it("keeps the classifier model unchanged when model selection is cancelled", async () => {
@@ -388,28 +386,6 @@ describe("prompt configuration", () => {
     expect(notifications.some(([message, level]) => level === "warning" && String(message).match(/no decision model/i))).toBe(true);
   });
 
-  it("does not list the Forra classifier in config choices when it has no credentials", async () => {
-    const menuSelections = ["Classifier model", undefined];
-    const selectCalls: any[] = [];
-    const { commands } = await registerWithCommands();
-    const models = createModels({
-      authContext: { env: async () => undefined, fileExists: async () => false },
-    });
-    models.setProvider(createForraSystemOneProvider());
-    const { ctx, notifications } = setup({
-      select: async (title, options) => {
-        selectCalls.push([title, options]);
-        return menuSelections.shift();
-      },
-    });
-    ctx.modelRegistry = models;
-
-    await commands.get("jev-guard-config").handler("", ctx);
-
-    expect(selectCalls[1][1]).not.toContain("forra-system-one/jev-latest");
-    expect(notifications.some(([message, level]) => level === "warning" && String(message).match(/no decision model/i))).toBe(true);
-  });
-
   it("reports unavailable UI and exits without modifying prompt files", async () => {
     const { commands } = await registerWithCommands();
     const select = vi.fn(async () => undefined);
@@ -429,57 +405,40 @@ describe("prompt configuration", () => {
 describe("classifier model selection", () => {
   function registerHandlers() {
     const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown>>();
-    const providers = new Map<string, any>();
+    const registerProvider = vi.fn();
     extension({
       on: (name: string, handler: (event: any, ctx: any) => Promise<unknown>) => handlers.set(name, handler),
-      registerProvider: (provider: any) => providers.set(provider.id, provider),
+      registerProvider,
     } as any);
-    return { handlers, providers };
+    return { handlers, registerProvider };
   }
 
-  it("registers the forra-system-one classifier provider", () => {
-    const { providers } = registerHandlers();
+  it("does not register a provider during extension initialization", () => {
+    const { registerProvider } = registerHandlers();
 
-    expect(providers.get("forra-system-one")?.id).toBe("forra-system-one");
-    expect(providers.get("forra-system-one")?.getAllModels()).toEqual([
-      expect.objectContaining({ type: "classifier", id: "jev-latest" }),
-    ]);
+    expect(registerProvider).not.toHaveBeenCalled();
   });
 
   it("classifies with the model configured in config.json", async () => {
-    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ model: "forra-system-one/jev-latest" }));
+    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ model: "other-provider/other-model" }));
     const { handlers } = registerHandlers();
     const { ctx, classifyCalls } = setup();
 
     await handlers.get("tool_call")!(safeCall, ctx);
 
-    expect(classifyCalls.find((call) => call.lookup)?.lookup).toEqual(["classifier", "forra-system-one", "jev-latest"]);
+    expect(classifyCalls.find((call) => call.lookup)?.lookup).toEqual(["classifier", "other-provider", "other-model"]);
   });
 
-  it("names the configured model when it is unavailable", async () => {
-    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ model: "forra-system-one/jev-latest" }));
-    const { ctx, notifications } = setup({ model: null });
+  it("blocks and names the configured model when it is unavailable", async () => {
+    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ model: "other-provider/other-model" }));
+    const { ctx, notifications, classifyCalls } = setup({ model: null });
 
     await expect(handleGlobalToolCall(safeCall, ctx)).resolves.toMatchObject({
       block: true,
-      reason: expect.stringContaining("forra-system-one/jev-latest"),
+      reason: expect.stringContaining("other-provider/other-model"),
     });
-    expect(notifications.some(([message]) => String(message).includes("forra-system-one/jev-latest"))).toBe(true);
-  });
-
-  it("blocks the selected Forra classifier with a clear reason when provider auth is unavailable", async () => {
-    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ model: "forra-system-one/jev-latest" }));
-    const models = createModels({
-      authContext: { env: async () => undefined, fileExists: async () => false },
-    });
-    models.setProvider(createForraSystemOneProvider());
-    const { ctx } = setup();
-    ctx.modelRegistry = models;
-
-    await expect(handleGlobalToolCall(safeCall, ctx)).resolves.toMatchObject({
-      block: true,
-      reason: expect.stringMatching(/not configured|run \/login/i),
-    });
+    expect(notifications.some(([message]) => String(message).includes("other-provider/other-model"))).toBe(true);
+    expect(classifyCalls.filter((call) => call.classify)).toHaveLength(0);
   });
 
   it.each([
