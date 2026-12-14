@@ -1,6 +1,6 @@
 {
   "name": "@marclefrancois/pi-jev-guard",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Fail-closed Jev danger confirmation guard for Pi tool calls",
   "type": "module",
   "keywords": [
