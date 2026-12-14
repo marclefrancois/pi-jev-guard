@@ -34,7 +34,7 @@ pi install npm:@marclefrancois/pi-jev-guard
 The guard reads the classifier model from `<agent-dir>/jev-guard/config.json`:
 
 ```json
-{ "model": "forra-system-one/jev-latest" }
+{ "model": "typesafe/jev-latest" }
 ```
 
 The value is `<provider>/<model-id>`. If the file or the `model` field is
@@ -45,35 +45,49 @@ it has no credentials, the guard blocks the call.
 In `/jev-guard-config`, select **Classifier model** to pick one of the decision
 models that have credentials.
 
-### Forra System One
+### Using Forra System One
 
-Forra is a public product with a different URL for each tenant, such as
-`https://app.forra-ai.com`. API tokens are bound to their tenant. The extension
-registers the `forra-system-one` provider with the classifier model `jev-latest`,
-which calls Forra's `/api/system-one/predict` endpoint. Pi's `models.json` cannot
-declare classifier (decision) models.
+Forra serves the TypeSafe System One protocol at
+`https://<tenant>/api/system-one`. You can redirect Pi's built-in `typesafe`
+provider to your Forra tenant in `models.json`:
 
-1. Create an API token under **Settings → Security → API Tokens → Create** with
-   access to `/api/system-one/*`. Advanced mode is reserved for organization
-   administrators: use route `/api/system-one/*` and verbs `READ` and `WRITE`.
-2. Run `/login` (or `pi auth login forra-system-one`), select **Forra System
-   One**, and enter the tenant root URL (without `/api/system-one`) and token.
-   Alternatively, set `FORRA_SYSTEM_ONE_BASE_URL` and
-   `FORRA_SYSTEM_ONE_API_KEY`. For each field, the credential value takes
-   precedence over the environment variable; there is no default URL.
-   Credentials are stored in `<agent-dir>/auth.json`, where `<agent-dir>` is
-   `~/.pi/agent` by default or the directory set by `PI_CODING_AGENT_DIR`.
-3. In `/jev-guard-config`, select **Classifier model →
-   forra-system-one/jev-latest**. The model is listed only when credentials are
-   available.
-4. Verify that a harmless command passes, and that `rm -rf` on a nonexistent
+1. Create a Forra API token with access to `/api/system-one/*` (**Settings →
+   Security → API Tokens → Create**). Advanced mode is reserved for organization
+   administrators: route `/api/system-one/*`, verbs `READ` and `WRITE`.
+2. Add the `typesafe` provider override to `<agent-dir>/models.json`
+   (`~/.pi/agent` by default, or the directory set by `PI_CODING_AGENT_DIR`):
+
+   ```json
+   {
+     "providers": {
+       "typesafe": {
+         "baseUrl": "https://<tenant>/api/system-one"
+       }
+     }
+   }
+   ```
+
+3. Register the Forra token for the `typesafe` provider via `/login` →
+   **TypeSafe**, `pi auth login typesafe --api-key`, or `TYPESAFE_API_KEY`.
+4. Keep the default classifier model (`typesafe/jev-latest`).
+5. Verify that a harmless command passes, and that `rm -rf` on a nonexistent
    path under your home directory is blocked or asks for confirmation.
 
-An HTTP 400 error, `Token does not have the right to access this API resource`,
-means the token has no access to System One. `Provider is not configured:
-forra-system-one` means the URL or token is missing. Run `/login` or set
-`FORRA_SYSTEM_ONE_BASE_URL` and `FORRA_SYSTEM_ONE_API_KEY`. A token from another
-tenant receives HTTP 401.
+**Limits:**
+- Usage cost is recorded as `0` because Pi applies the TypeSafe catalog price.
+- The entire `typesafe` provider (both the guard and codemode) is redirected to
+  Forra.
+
+**Troubleshooting:**
+- An HTTP 400 error, `Token does not have the right to access this API resource`,
+  means the token does not have access to System One.
+
+**Migration from `forra-system-one/jev-latest`:**
+If `<agent-dir>/jev-guard/config.json` still specifies
+`"forra-system-one/jev-latest"`, the guard blocks tool calls fail-closed with
+`classifier forra-system-one/jev-latest is unavailable`. There is no automatic
+migration: remove the `model` field from `config.json` or select
+`typesafe/jev-latest` in `/jev-guard-config`.
 
 ## Customizing classifier prompts
 
