@@ -45,15 +45,12 @@ it has no credentials, the guard blocks the call.
 In `/jev-guard-config`, select **Classifier model** to pick one of the decision
 models that have credentials.
 
-### Using Forra System One
+### Using a custom TypeSafe System One endpoint
 
-Forra serves the TypeSafe System One protocol at
-`https://<tenant>/api/system-one`. You can redirect Pi's built-in `typesafe`
-provider to your Forra tenant in `models.json`:
+Pi lets you change the base URL of the built-in `typesafe` provider in
+`models.json` (for example, `https://<host>/api/system-one`):
 
-1. Create a Forra API token with access to `/api/system-one/*` (**Settings →
-   Security → API Tokens → Create**). Advanced mode is reserved for organization
-   administrators: route `/api/system-one/*`, verbs `READ` and `WRITE`.
+1. Get an API token for your System One endpoint.
 2. Add the `typesafe` provider override to `<agent-dir>/models.json`
    (`~/.pi/agent` by default, or the directory set by `PI_CODING_AGENT_DIR`):
 
@@ -61,13 +58,13 @@ provider to your Forra tenant in `models.json`:
    {
      "providers": {
        "typesafe": {
-         "baseUrl": "https://<tenant>/api/system-one"
+         "baseUrl": "https://<host>/api/system-one"
        }
      }
    }
    ```
 
-3. Register the Forra token for the `typesafe` provider via `/login` →
+3. Register the API token for the `typesafe` provider via `/login` →
    **TypeSafe**, `pi auth login typesafe --api-key`, or `TYPESAFE_API_KEY`.
 4. Keep the default classifier model (`typesafe/jev-latest`).
 5. Verify that a harmless command passes, and that `rm -rf` on a nonexistent
@@ -76,18 +73,11 @@ provider to your Forra tenant in `models.json`:
 **Limits:**
 - Usage cost is recorded as `0` because Pi applies the TypeSafe catalog price.
 - The entire `typesafe` provider (both the guard and codemode) is redirected to
-  Forra.
+  the custom base URL.
 
 **Troubleshooting:**
 - An HTTP 400 error, `Token does not have the right to access this API resource`,
-  means the token does not have access to System One.
-
-**Migration from `forra-system-one/jev-latest`:**
-If `<agent-dir>/jev-guard/config.json` still specifies
-`"forra-system-one/jev-latest"`, the guard blocks tool calls fail-closed with
-`classifier forra-system-one/jev-latest is unavailable`. There is no automatic
-migration: remove the `model` field from `config.json` or select
-`typesafe/jev-latest` in `/jev-guard-config`.
+  means the token does not have access to the endpoint.
 
 ## Customizing classifier prompts
 
