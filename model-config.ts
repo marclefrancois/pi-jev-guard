@@ -4,6 +4,7 @@ import { guardDir, writeGuardFile } from "./prompt-config.ts";
 
 const CONFIG_FILE = "config.json";
 export const DEFAULT_CLASSIFIER_MODEL = "typesafe/jev-latest";
+export const DEFAULT_DANGER_THRESHOLD = 0.6;
 
 export type ClassifierModelReference = { provider: string; id: string };
 
@@ -44,4 +45,23 @@ export async function loadClassifierModel(): Promise<ClassifierModelReference> {
 export async function saveClassifierModel(model: ClassifierModelReference): Promise<void> {
   const config = await readConfig();
   await writeGuardFile(CONFIG_FILE, `${JSON.stringify({ ...config, model: formatModelReference(model) }, null, 2)}\n`);
+}
+
+function validateDangerThreshold(threshold: unknown): number {
+  if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+    throw new Error(`${CONFIG_FILE} "dangerThreshold" must be a number between 0 and 1`);
+  }
+  return threshold;
+}
+
+export async function loadDangerThreshold(): Promise<number> {
+  const config = await readConfig();
+  if (config.dangerThreshold === undefined) return DEFAULT_DANGER_THRESHOLD;
+  return validateDangerThreshold(config.dangerThreshold);
+}
+
+export async function saveDangerThreshold(threshold: number): Promise<void> {
+  const validated = validateDangerThreshold(threshold);
+  const config = await readConfig();
+  await writeGuardFile(CONFIG_FILE, `${JSON.stringify({ ...config, dangerThreshold: validated }, null, 2)}\n`);
 }
