@@ -1,9 +1,8 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { guardDir, writeGuardFile } from "./prompt-config.ts";
+import { guardDir, writeAtomicFile, writeGuardFile } from "./prompt-config.ts";
 
 const execFile = promisify(execFileCallback);
 
@@ -132,27 +131,6 @@ async function readConfigFile(filePath: string, source: string): Promise<Partial
   }
   const parsed: unknown = JSON.parse(content);
   return validatePartialConfig(parsed, source);
-}
-
-async function writeAtomicFile(filePath: string, content: string): Promise<void> {
-  const directory = path.dirname(filePath);
-  const fileName = path.basename(filePath);
-  await fs.mkdir(directory, { recursive: true });
-  const temporary = path.join(directory, `.${fileName}.${randomUUID()}.tmp`);
-  let handle: fs.FileHandle | undefined;
-  let created = false;
-  try {
-    handle = await fs.open(temporary, "wx");
-    created = true;
-    await handle.writeFile(content, "utf8");
-    await handle.close();
-    handle = undefined;
-    await fs.rename(temporary, filePath);
-  } catch (error) {
-    if (handle) await handle.close().catch(() => {});
-    if (created) await fs.unlink(temporary).catch(() => {});
-    throw error;
-  }
 }
 
 export async function resolveProjectRoot(cwd?: string): Promise<ProjectRootResolution> {

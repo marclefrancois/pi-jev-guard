@@ -242,6 +242,7 @@ export async function handleGlobalToolCall(
     cwd: effectiveCwd,
     allowTmpFiles: guardConfig.allowTmpFiles,
     allowRepoFiles: guardConfig.allowRepoFiles,
+    resolvedProjectRoot: { projectRoot: guardConfig.projectRoot, repoRoot: guardConfig.repoRoot },
   });
   if (!isCurrent()) return expiredDecision;
   if (bypass.allowed) {
@@ -595,7 +596,7 @@ export default function (pi: ExtensionAPI) {
     description: "Configure the jev-guard classifier model, danger threshold, bypasses, and prompts",
     handler: async (_args, ctx) => {
       if (!ctx.hasUI) {
-        ctx.ui.notify("pi-jev-guard: interactive UI is unavailable for prompt editing.", "error");
+        ctx.ui.notify("pi-jev-guard: interactive UI is unavailable for configuration.", "error");
         return;
       }
       try {

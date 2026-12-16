@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { projectConfigPath, resolveProjectRoot } from "./model-config.ts";
+import { projectConfigPath, resolveProjectRoot, type ProjectRootResolution } from "./model-config.ts";
 import { guardDir } from "./prompt-config.ts";
 
 const execFile = promisify(execFileCallback);
@@ -15,6 +15,7 @@ export type BypassOptions = {
   cwd?: string;
   allowTmpFiles: boolean;
   allowRepoFiles: boolean;
+  resolvedProjectRoot?: ProjectRootResolution;
 };
 
 type SupportedShellCommand = "rm" | "mv" | "cp" | "touch" | "mkdir" | "rmdir";
@@ -503,8 +504,15 @@ async function classifyPath(
   return undefined;
 }
 
-async function buildPathCheckContext(cwd: string, options: BypassOptions): Promise<PathCheckContext> {
-  const { projectRoot, repoRoot } = await resolveProjectRoot(cwd);
+async function buildPathCheckContext(
+  cwd: string,
+  defaultCwd: string,
+  options: BypassOptions,
+): Promise<PathCheckContext> {
+  const { projectRoot, repoRoot } =
+    options.resolvedProjectRoot && cwd === defaultCwd
+      ? options.resolvedProjectRoot
+      : await resolveProjectRoot(cwd);
   const [tmpRoots, canonicalAgentGuardDir, canonicalProjectConfig, canonicalRepoRoot] = await Promise.all([
     options.allowTmpFiles ? collectTmpRoots() : Promise.resolve([]),
     canonicalizeExistingOrAncestor(guardDir()),
@@ -619,7 +627,7 @@ export async function evaluateDeterministicBypass(
     return { allowed: false };
   }
 
-  const ctx = await buildPathCheckContext(effectiveCwd, options);
+  const ctx = await buildPathCheckContext(effectiveCwd, defaultCwd, options);
   const mutatedTargets: string[] = [];
   let usedTmp = false;
   let usedRepo = false;
