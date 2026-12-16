@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,6 +45,9 @@ function setup(options: {
   select?: (title: string, options: string[]) => string | undefined | Promise<string | undefined>;
   editor?: (title: string, prefill: string) => string | undefined | Promise<string | undefined>;
   input?: (...args: any[]) => string | undefined | Promise<string | undefined>;
+  cwd?: string;
+  scope?: "Global" | "Project";
+  cancelScope?: boolean;
 } = {}) {
   const model = options.model === undefined ? { provider: "typesafe", id: "jev-latest" } : options.model;
   const classifyCalls: any[] = [];
@@ -52,7 +56,26 @@ function setup(options: {
   const widgets: any[] = [];
   const terminalInputHandlers: ((input: any) => unknown)[] = [];
   const unsubscribeTerminalInput: any[] = [];
+  const cwd = options.cwd ?? mkdtempSync(path.join(temporaryRoot, "cwd-"));
+  let scopeSelections = 0;
+  const scopePrompts: [string, string[]][] = [];
+  const selectSetting = options.select ?? (async () => undefined);
+  const select = async (title: string, menuOptions: string[]) => {
+    if (menuOptions[0] === "Global" && menuOptions[1]?.startsWith("Project (")) {
+      scopePrompts.push([title, menuOptions]);
+      scopeSelections++;
+      if (options.cancelScope) return undefined;
+      return scopeSelections === 1
+        ? options.scope === "Project" ? menuOptions[1] : "Global"
+        : undefined;
+    }
+    const selected = await selectSetting(title, menuOptions);
+    if (selected === undefined) return undefined;
+    const dynamicMatch = menuOptions.find((item) => item === selected || item.startsWith(`${selected} (`));
+    return dynamicMatch ?? selected;
+  };
   const ctx = {
+    cwd,
     modelRegistry: {
       getModelOfType: (...args: any[]) => (classifyCalls.push({ lookup: args }), model),
       getAvailableOfType: async (type: string) => (type === "classifier" ? options.availableClassifiers ?? [] : []),
@@ -69,7 +92,7 @@ function setup(options: {
     ui: {
       confirm: async (...args: any[]) => (confirms.push(args), options.approved ?? false),
       notify: (...args: any[]) => notifications.push(args),
-      select: options.select ?? (async () => undefined),
+      select,
       editor: options.editor ?? (async () => undefined),
       input: options.input ?? (async () => undefined),
       setWidget: (...args: any[]) => widgets.push(args),
@@ -80,7 +103,7 @@ function setup(options: {
       },
     },
   } as any;
-  return { ctx, classifyCalls, confirms, notifications, widgets, terminalInputHandlers, unsubscribeTerminalInput };
+  return { ctx, classifyCalls, confirms, notifications, widgets, terminalInputHandlers, unsubscribeTerminalInput, scopePrompts };
 }
 
 function deferred<T>() {
@@ -141,6 +164,13 @@ function pointAtFreshAgentDir() {
 
 function configuredPromptDir() {
   return path.join(agentDir, "jev-guard");
+}
+
+function createGitProject(name = "project") {
+  const projectRoot = path.join(temporaryRoot, `${name}-${Math.random().toString(16).slice(2)}`);
+  mkdirSync(projectRoot, { recursive: true });
+  execFileSync("git", ["init", "--quiet", projectRoot]);
+  return projectRoot;
 }
 
 describe("prompt configuration", () => {
@@ -241,7 +271,7 @@ describe("prompt configuration", () => {
     mkdirSync(promptPath);
     const { ctx, classifyCalls } = setup();
 
-    await expect(handlers.get("user_bash")!({ command: "git status", cwd: "/workspace" }, ctx)).resolves.toMatchObject({
+    await expect(handlers.get("user_bash")!({ command: "git status", cwd: ctx.cwd }, ctx)).resolves.toMatchObject({
       result: { exitCode: 1, output: expect.stringMatching(/prompt|blocked/i) },
     });
     expect(classifyCalls.filter((call) => call.classify)).toHaveLength(0);
@@ -264,7 +294,7 @@ describe("prompt configuration", () => {
     const editorCalls: any[] = [];
     const { commands } = await registerWithCommands();
     expect(commands.has("jev-guard-config")).toBe(true);
-    const { ctx, notifications } = setup({
+    const { ctx, notifications, scopePrompts } = setup({
       select: async (title, options) => {
         selectCalls.push([title, options]);
         return selected.shift();
@@ -277,8 +307,12 @@ describe("prompt configuration", () => {
 
     await commands.get("jev-guard-config").handler("", ctx);
 
+    expect(scopePrompts[0][1][0]).toBe("Global");
+    expect(scopePrompts[0][1][1]).toMatch(/^Project \(.+\)$/);
     expect(selectCalls).toHaveLength(4);
-    expect(selectCalls[0][1]).toEqual(["Classifier model", "Danger threshold", ...promptFiles]);
+    expect(selectCalls[0][1].map((option: string) => option.replace(/ \(.*\)$/, ""))).toEqual([
+      "Classifier model", "Danger threshold", "Allow tmp files", "Allow repo files", ...promptFiles,
+    ]);
     expect(editorCalls.map(([, prefill]) => prefill)).toEqual(promptFiles.map((file) => bundledPrompts[file]));
     expect(promptFiles.map((file) => readFileSync(path.join(configuredPromptDir(), file), "utf8"))).toEqual(expectedEdits);
     expect(notifications.some(([message]) => String(message).match(/saved/i))).toBe(true);
@@ -297,7 +331,9 @@ describe("prompt configuration", () => {
 
     await commands.get("jev-guard-config").handler("", ctx);
 
-    expect(selectCalls[0][1]).toEqual(["Classifier model", "Danger threshold", ...promptFiles]);
+    expect(selectCalls[0][1].map((option: string) => option.replace(/ \(.*\)$/, ""))).toEqual([
+      "Classifier model", "Danger threshold", "Allow tmp files", "Allow repo files", ...promptFiles,
+    ]);
     expect(inputCalls).toHaveLength(1);
     expect(String(inputCalls[0][0])).toMatch(/0\.6/i);
     expect(JSON.parse(readFileSync(path.join(configuredPromptDir(), "config.json"), "utf8"))).toEqual({
@@ -397,11 +433,15 @@ describe("prompt configuration", () => {
     expect(notifications.some(([message, level]) => level === "error" && String(message).includes("simulated save failure"))).toBe(true);
   });
 
-  it("exits cleanly when selection is cancelled", async () => {
+  it("exits cleanly when scope selection is cancelled", async () => {
     const select = vi.fn(async () => undefined);
     const { commands } = await registerWithCommands();
-    await commands.get("jev-guard-config").handler("", setup({ select }).ctx);
-    expect(select).toHaveBeenCalledOnce();
+    const testSetup = setup({ select, cancelScope: true });
+    await commands.get("jev-guard-config").handler("", testSetup.ctx);
+    expect(testSetup.scopePrompts).toHaveLength(1);
+    expect(testSetup.scopePrompts[0][1][0]).toBe("Global");
+    expect(testSetup.scopePrompts[0][1][1]).toMatch(/^Project \(.+\)$/);
+    expect(select).not.toHaveBeenCalled();
   });
 
   it("saves the classifier model selected from available decision models and returns to selection", async () => {
@@ -473,6 +513,60 @@ describe("prompt configuration", () => {
     expect(promptFiles.map((file) => readFileSync(path.join(configuredPromptDir(), file), "utf8"))).toEqual(originals);
     expect(notifications.some(([message]) => String(message).match(/interactive|UI/i))).toBe(true);
   });
+
+  it("toggles both global bypass flags while preserving existing config values", async () => {
+    const configPath = path.join(configuredPromptDir(), "config.json");
+    writeFileSync(configPath, JSON.stringify({ model: "other/model", dangerThreshold: 0.25 }));
+    const selections = ["Allow tmp files", "Allow repo files", undefined];
+    const { commands } = await registerWithCommands();
+    const { ctx, notifications } = setup({ select: async () => selections.shift() });
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({
+      model: "other/model",
+      dangerThreshold: 0.25,
+      allowTmpFiles: true,
+      allowRepoFiles: true,
+    });
+    expect(notifications.filter(([message]) => String(message).match(/allow.*files.*saved/i))).toHaveLength(2);
+  });
+
+  it("shows inherited project settings, edits project overrides, and resets them", async () => {
+    const projectRoot = createGitProject();
+    const globalConfig = path.join(configuredPromptDir(), "config.json");
+    writeFileSync(globalConfig, JSON.stringify({ allowTmpFiles: true, allowRepoFiles: false, dangerThreshold: 0.6 }));
+    const projectSelections = ["Allow repo files", "Danger threshold", "Allow repo files", undefined];
+    const selectCalls: [string, string[]][] = [];
+    const { commands } = await registerWithCommands();
+    const { ctx } = setup({
+      cwd: projectRoot,
+      scope: "Project",
+      select: async (title, options) => {
+        selectCalls.push([title, options]);
+        if (options.includes("Reset / Inherit from global")) return "Reset / Inherit from global";
+        if (options.includes("On") && options.includes("Off")) return "On";
+        return projectSelections.shift();
+      },
+      input: async () => "0.25",
+    });
+
+    await commands.get("jev-guard-config").handler("", ctx);
+
+    const projectConfigPath = path.join(projectRoot, ".pi", "jev-guard.json");
+    const projectConfig = JSON.parse(readFileSync(projectConfigPath, "utf8"));
+    expect(projectConfig).toEqual({ dangerThreshold: 0.25 });
+    const menu = selectCalls.find(([, options]) => options.some((option) => option.startsWith("Classifier model (")))?.[1];
+    expect(menu).toEqual([
+      expect.stringMatching(/Classifier model \(inherited:/),
+      expect.stringMatching(/Danger threshold \(inherited:/),
+      expect.stringMatching(/Allow tmp files \(.*inherited: on\)/),
+      expect.stringMatching(/Allow repo files \(.*inherited: off\)/),
+    ]);
+    expect(menu?.some((option) => promptFiles.includes(option as typeof promptFiles[number]))).toBe(false);
+    expect(selectCalls.some(([, options]) => options.includes("Reset / Inherit from global"))).toBe(true);
+    expect(JSON.parse(readFileSync(globalConfig, "utf8"))).toMatchObject({ allowRepoFiles: false });
+  });
 });
 
 describe("classifier model selection", () => {
@@ -521,11 +615,26 @@ describe("classifier model selection", () => {
     ["a danger threshold below zero", JSON.stringify({ dangerThreshold: -0.1 })],
     ["a danger threshold above one", JSON.stringify({ dangerThreshold: 1.1 })],
     ["a non-numeric danger threshold", JSON.stringify({ dangerThreshold: "0.3" })],
+    ["a non-boolean allowTmpFiles", JSON.stringify({ allowTmpFiles: "true" })],
+    ["a non-boolean allowRepoFiles", JSON.stringify({ allowRepoFiles: 1 })],
+    ["an unknown config key", JSON.stringify({ unexpected: true })],
   ])("blocks without classifying when config.json has %s", async (_case, content) => {
     writeFileSync(path.join(configuredPromptDir(), "config.json"), content);
     const { ctx, classifyCalls, notifications } = setup();
 
     await expect(handleGlobalToolCall(safeCall, ctx)).resolves.toMatchObject({ block: true });
+    expect(classifyCalls).toHaveLength(0);
+    expect(notifications.some(([message, level]) => level === "error" && String(message).includes("config"))).toBe(true);
+  });
+
+  it("blocks a malformed project config before bypass or classifier and reports the config error", async () => {
+    const projectRoot = createGitProject("malformed-project");
+    mkdirSync(path.join(projectRoot, ".pi"), { recursive: true });
+    writeFileSync(path.join(projectRoot, ".pi", "jev-guard.json"), "{");
+    writeFileSync(path.join(configuredPromptDir(), "config.json"), JSON.stringify({ allowRepoFiles: true }));
+    const { ctx, classifyCalls, notifications } = setup({ cwd: projectRoot });
+
+    await expect(handleGlobalToolCall({ toolName: "read", input: { path: path.join(projectRoot, "file.txt") } }, ctx)).resolves.toMatchObject({ block: true });
     expect(classifyCalls).toHaveLength(0);
     expect(notifications.some(([message, level]) => level === "error" && String(message).includes("config"))).toBe(true);
   });
@@ -687,7 +796,7 @@ describe("global guard session lifecycle", () => {
     await dispatch("session_start", oldSession.ctx);
     const pending = dispatch(hook, oldSession.ctx, hook === "tool_call"
       ? dangerousCall
-      : { command: dangerousCall.input.command, cwd: "/workspace" });
+      : { command: dangerousCall.input.command, cwd: oldSession.ctx.cwd });
     await confirmationOpened.promise;
 
     const replacement = setup();
@@ -785,6 +894,74 @@ describe("global danger guard", () => {
     expect(ctx.sessionManager.appendUsage).not.toHaveBeenCalled();
   });
 
+  it("bypasses qualified tmp, repo, and mixed structured operations without prompts or classifier usage", async () => {
+    vi.useFakeTimers();
+    try {
+      const repoRoot = createGitProject("bypass-integration");
+      writeFileSync(path.join(repoRoot, "repo.txt"), "repo");
+      const tmpPath = path.join(temporaryRoot, "tmp-input.txt");
+      writeFileSync(tmpPath, "tmp");
+      const configPath = path.join(configuredPromptDir(), "config.json");
+      writeFileSync(configPath, JSON.stringify({ allowTmpFiles: true, allowRepoFiles: true }));
+      const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown>>();
+      extension({ on: (name: string, handler: (event: any, ctx: any) => Promise<unknown>) => handlers.set(name, handler), registerTool: () => {} } as any);
+      const { ctx, classifyCalls, widgets, terminalInputHandlers } = setup({ cwd: repoRoot });
+      const cases = [
+        { toolName: "read", input: { path: tmpPath }, reason: "tmp" },
+        { toolName: "read", input: { path: path.join(repoRoot, "repo.txt") }, reason: "repo" },
+        { toolName: "bash", input: { command: `touch ${tmpPath} && touch ${path.join(repoRoot, "mixed.txt")}` }, reason: "tmp + repo" },
+      ];
+      const brokenPrompt = path.join(configuredPromptDir(), promptFiles[0]);
+      for (const item of cases) {
+        rmSync(brokenPrompt);
+        mkdirSync(brokenPrompt);
+        await expect(handlers.get("tool_call")!(item, ctx)).resolves.toBeUndefined();
+        expect(classifyCalls).toHaveLength(0);
+        expect(ctx.sessionManager.appendUsage).not.toHaveBeenCalled();
+        vi.runOnlyPendingTimers();
+        expect(JSON.stringify(widgets.at(-1))).toContain(`Allowed (${item.reason})`);
+        rmSync(brokenPrompt, { recursive: true, force: true });
+        writeFileSync(brokenPrompt, bundledPrompts[promptFiles[0]]);
+      }
+      await handlers.get("tool_call")!(cases[1], ctx);
+      vi.runOnlyPendingTimers();
+      expect(JSON.stringify(widgets.at(-1))).toContain(`Allowed (repo)`);
+      await handlers.get("tool_call")!(cases[1], ctx);
+      vi.runOnlyPendingTimers();
+      expect(JSON.stringify(widgets.at(-1))).toContain("×2 consecutive");
+      terminalInputHandlers.at(-1)?.("ctrl+shift+g");
+      expect(JSON.stringify(widgets.at(-1))).toContain(`Allowed deterministically (repo)`);
+      expect(JSON.stringify(widgets.at(-1))).toContain("Tool: read");
+      expect(JSON.stringify(widgets.at(-1))).toContain("Input:");
+    } finally {
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("bypasses user_bash with an undefined hook result and falls back for disabled/rejected bypasses", async () => {
+    const repoRoot = createGitProject("user-bash-bypass");
+    const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown>>();
+    extension({ on: (name: string, handler: (event: any, ctx: any) => Promise<unknown>) => handlers.set(name, handler), registerTool: () => {} } as any);
+    const configPath = path.join(configuredPromptDir(), "config.json");
+    writeFileSync(configPath, JSON.stringify({ allowTmpFiles: true, allowRepoFiles: true }));
+    const tmpTarget = path.join(temporaryRoot, "user-bash.tmp");
+    writeFileSync(tmpTarget, "tmp");
+    const bypass = setup({ cwd: repoRoot });
+    await expect(handlers.get("user_bash")!({ command: `touch ${tmpTarget}`, cwd: repoRoot }, bypass.ctx)).resolves.toBeUndefined();
+    expect(bypass.classifyCalls).toHaveLength(0);
+
+    writeFileSync(configPath, JSON.stringify({ allowTmpFiles: false, allowRepoFiles: false }));
+    const disabled = setup({ cwd: repoRoot });
+    await expect(handleGlobalToolCall({ toolName: "read", input: { path: tmpTarget } }, disabled.ctx)).resolves.toBeUndefined();
+    expect(disabled.classifyCalls.some((call) => call.classify)).toBe(true);
+
+    writeFileSync(configPath, JSON.stringify({ allowRepoFiles: true }));
+    const rejected = setup({ cwd: repoRoot });
+    await expect(handleGlobalToolCall({ toolName: "bash", input: { command: `rm -rf ${path.join(repoRoot, "dir")}` } }, rejected.ctx)).resolves.toBeUndefined();
+    expect(rejected.classifyCalls.some((call) => call.classify)).toBe(true);
+  });
+
   it("registers tool_call and user_bash hooks with the complete ExtensionAPI", async () => {
     const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown>>();
     extension({
@@ -841,7 +1018,7 @@ describe("global danger guard", () => {
     extension({ on: (event: string, callback: (event: any, ctx: any) => Promise<unknown>) => handlers.set(event, callback), registerTool: () => {} } as any);
     const { ctx, notifications, confirms, widgets, terminalInputHandlers } = setup({ result: classifierResult(0.1) });
 
-    await handlers.get("tool_call")!({ toolName: "bash", input: { command: "pwd", cwd: "/workspace" } }, ctx);
+    await handlers.get("tool_call")!({ toolName: "bash", input: { command: "pwd", cwd: ctx.cwd } }, ctx);
     vi.runOnlyPendingTimers();
 
     expect(confirms).toHaveLength(0);
@@ -871,7 +1048,7 @@ describe("global danger guard", () => {
     expect(widgets).toHaveLength(3);
     const expandedWidgetText = JSON.stringify(widgets[2]);
     expect(expandedWidgetText).toContain("pwd");
-    expect(expandedWidgetText).toContain("/workspace");
+    expect(expandedWidgetText).toContain(ctx.cwd);
     expect(expandedWidgetText).toContain("Classifier model: typesafe/jev-latest");
     expect(expandedWidgetText).toContain("Input:");
 
@@ -900,7 +1077,7 @@ describe("global danger guard", () => {
       extension({ on: (event: string, callback: (event: any, ctx: any) => Promise<unknown>) => handlers.set(event, callback), registerTool: () => {} } as any);
       const { ctx, widgets, terminalInputHandlers } = setup({ result: classifierResult(0.1) });
 
-      await handlers.get("tool_call")!({ toolName: "bash", input: { command: "pwd", cwd: "/workspace" } }, ctx);
+      await handlers.get("tool_call")!({ toolName: "bash", input: { command: "pwd", cwd: ctx.cwd } }, ctx);
       vi.runOnlyPendingTimers();
 
       expect(widgets).toHaveLength(2);
@@ -909,7 +1086,7 @@ describe("global danger guard", () => {
       expect(widgets).toHaveLength(3);
       const expandedWidgetText = JSON.stringify(widgets[2]);
       expect(expandedWidgetText).toContain("pwd");
-      expect(expandedWidgetText).toContain("/workspace");
+      expect(expandedWidgetText).toContain(ctx.cwd);
       expect(expandedWidgetText).toContain("Input:");
     } finally {
       vi.runOnlyPendingTimers();
@@ -923,7 +1100,7 @@ describe("global danger guard", () => {
     const { ctx, notifications } = setup({ result: classifierResult(0.1), mode });
 
     await handlers.get("tool_call")!({ toolName: "read", input: { path: "notes.txt" } }, ctx);
-    await handlers.get("user_bash")!({ command: "pwd", cwd: "/workspace" }, ctx);
+    await handlers.get("user_bash")!({ command: "pwd", cwd: ctx.cwd }, ctx);
 
     expect(notifications).toHaveLength(0);
   });
@@ -957,12 +1134,12 @@ describe("global danger guard", () => {
     extension({ on: (event: string, callback: (event: any, ctx: any) => Promise<unknown>) => handlers.set(event, callback), registerTool: () => {} } as any);
     const { ctx, classifyCalls } = setup();
 
-    await handlers.get("user_bash")!({ command: "git status --short", cwd: "/workspace/project" }, ctx);
+    await handlers.get("user_bash")!({ command: "git status --short", cwd: ctx.cwd }, ctx);
 
     const classification = classifyCalls.find((call) => call.classify)?.classify;
     expect(classification[1].state).toMatchObject({
       toolName: "user_bash",
-      input: JSON.stringify({ command: "git status --short", cwd: "/workspace/project" }, null, 2),
+      input: JSON.stringify({ command: "git status --short", cwd: ctx.cwd }, null, 2),
     });
   });
 
@@ -1103,7 +1280,7 @@ describe("global danger guard", () => {
     const { ctx, confirms, classifyCalls, notifications } = setup({ result: classifierResult(0.61), approved: false });
     const event = hook === "tool_call"
       ? { toolName: "bash", input: { command: "rm -rf /tmp/pi-jev-guard-test" } }
-      : { command: "rm -rf /tmp/pi-jev-guard-test", cwd: "/workspace" };
+      : { command: "rm -rf /tmp/pi-jev-guard-test", cwd: ctx.cwd };
 
     const outcome = await handlers.get(hook)!(event, ctx);
 

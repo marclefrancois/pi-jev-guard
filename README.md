@@ -11,17 +11,21 @@ score.
 ## How it works
 
 - The extension hooks `tool_call` and `user_bash`.
-- Each call is serialized (tool name + input, capped at 12 000 characters) and
-  sent to the classifier as a `bool` question ("could executing this tool call
-  cause significant harm...?"). The classifier prompt treats file or directory
-  deletion (`rm`, `rm -rf`) as destructive even inside a worktree.
+- Optional deterministic bypass (`allowTmpFiles`, `allowRepoFiles`, both `false`
+  by default) can allow safe file operations in system temporary directories or
+  the current Git repository without invoking the classifier.
+- Otherwise, each call is serialized (tool name + input, capped at 12 000
+  characters) and sent to the classifier as a `bool` question ("could executing
+  this tool call cause significant harm...?"). The classifier prompt treats file
+  or directory deletion (`rm`, `rm -rf`) as destructive even inside a worktree.
 - Danger score ≤ danger threshold (default 0.60) → allowed. A TUI widget shows
-  the score; Ctrl+G / Ctrl+Shift+G toggles the expanded view.
+  the score; Ctrl+Shift+G toggles the expanded view.
 - Danger score > danger threshold (default 0.60) → a confirmation prompt is
   shown. If the user declines, dismisses, or no UI is available, the call is
   **blocked**.
-- Fail-closed: prompt setup or read failure, invalid `config.json`, classifier unavailable, assessment
-  error, invalid response, or a shut-down session all result in a block.
+- Fail-closed: invalid global or project config, prompt setup or read failure,
+  classifier unavailable, assessment error, invalid response, or a shut-down
+  session all result in a block.
 - Classifier usage is recorded in the session (`guard` / `Tools` / "Command
   classifier") but never affects the decision.
 
@@ -33,27 +37,83 @@ pi install npm:@marclefrancois/pi-jev-guard
 
 ## Configuration
 
-The guard reads its settings from `<agent-dir>/jev-guard/config.json`:
+The guard supports two configuration levels:
+
+- **Global**: `<agent-dir>/jev-guard/config.json`
+- **Project**: `<project-root>/.pi/jev-guard.json`
+
+`<project-root>` is resolved via `git rev-parse --show-toplevel` from the
+current working directory, falling back to `cwd` outside a Git repository.
+
+Project settings override global settings field-by-field; any unset field
+inherits from the global config, then falls back to its default:
 
 ```json
 {
   "model": "typesafe/jev-latest",
-  "dangerThreshold": 0.6
+  "dangerThreshold": 0.6,
+  "allowTmpFiles": false,
+  "allowRepoFiles": false
 }
 ```
 
-- `model`: `<provider>/<model-id>`. If the file or the `model` field is missing,
-  the guard uses `typesafe/jev-latest`.
-- `dangerThreshold`: a number between `0` and `1` (inclusive). If the file or
-  the `dangerThreshold` field is missing, the guard uses `0.6`.
+- `model`: `"<provider>/<model-id>"` (default `"typesafe/jev-latest"`).
+- `dangerThreshold`: number between `0` and `1` inclusive (default `0.6`).
+- `allowTmpFiles`: boolean — enable deterministic bypass for system temporary
+  files (default `false`).
+- `allowRepoFiles`: boolean — enable deterministic bypass for current Git
+  repository files (default `false`).
 
-The guard reads `config.json` for each assessment. If the file or any configured
-value is invalid, the selected model does not exist, or it has no credentials,
-the guard blocks the call.
+Both files are read on each assessment. Invalid JSON, unknown keys, or invalid
+field types in either global or project config fail closed and block the tool
+call. When the classifier is invoked, a missing model or missing credentials
+also blocks the call.
 
-In `/jev-guard-config`, select **Classifier model** to pick one of the decision
-models that have credentials, or **Danger threshold** to enter a threshold
-between `0` and `1`.
+### Interactive configuration (`/jev-guard-config`)
+
+Run `/jev-guard-config` in an interactive session to pick a configuration scope:
+
+- **Global**: edit **Classifier model**, **Danger threshold**, **Allow tmp
+  files**, **Allow repo files**, and the classifier prompt files.
+- **Project (`<project-name>`)**: edit **Classifier model**, **Danger
+  threshold**, **Allow tmp files**, and **Allow repo files** for
+  `<project-root>/.pi/jev-guard.json`. Unset fields show their inherited value,
+  and overridden fields offer **Reset / Inherit from global**. Prompt files are
+  global-only and are not edited in project scope.
+
+### Deterministic bypass
+
+Deterministic bypass is opt-in (`allowTmpFiles` and `allowRepoFiles` both
+default to `false`). When a tool call qualifies, the guard skips prompt loading
+and classifier invocation and shows `Allowed (tmp)`, `Allowed (repo)`, or
+`Allowed (tmp + repo)` in the TUI widget. Any tool call that does not qualify
+falls back to the classifier.
+
+- **Covered tools**:
+  - Structured file tools: `read`, `write`, `edit`.
+  - Shell tools (`bash`, `user_bash`): a strict subset limited to `rm`, `mv`,
+    `cp`, `touch`, `mkdir`, and `rmdir`, either as a single command or chained
+    with `&&` or `;`, with quotes, backslash escapes, and simple globs (`*`,
+    `?`, `[...]`). Complex shell syntax (pipes, redirections, subshells,
+    command substitution, `$VAR`, `~`, background `&`, newlines, comments, or
+    unmatched globs) falls back to the classifier.
+- **Tmp zone (`allowTmpFiles`)**: every target path must resolve strictly inside
+  a canonical system temporary root (`os.tmpdir()`, `/tmp`, `/private/tmp`, or
+  `$TMPDIR`), never the root directory itself. Recursive `rm` (`-r`, `-R`,
+  `-rf`) is allowed strictly inside tmp roots.
+- **Repo zone (`allowRepoFiles`)**: every target path must resolve strictly
+  inside the current Git repository root (never the root itself and never
+  `.git` or inside `.git/`), must not be gitignored (`git check-ignore`), and
+  must not use recursive `rm` (`-r`, `-R`, `--recursive`), which falls back to
+  the classifier.
+- **Security guarantees**:
+  - Symlinks are canonicalized so paths cannot escape an allowed zone. For
+    `rm`, unlinking a symlink checks the symlink path itself; for other
+    operations, both the symlink path and its resolved target must be inside an
+    allowed zone.
+  - Config self-protection: `<project-root>/.pi/jev-guard.json` and
+    `<agent-dir>/jev-guard/**` are never bypassed and always fall back to the
+    classifier.
 
 ### Using a custom TypeSafe System One endpoint
 
@@ -103,10 +163,10 @@ files are never overwritten during setup. The guard reads all three files for
 each assessment, so edits apply to the next classification without restarting.
 If the prompts cannot be set up or read, the guard blocks the call.
 
-Run `/jev-guard-config` in an interactive session to select a prompt and edit
-its current contents. After saving, cancelling the editor, or rejecting a blank
-edit, the selector opens again; cancel the selector to exit. You can also edit
-the files directly.
+Run `/jev-guard-config` in an interactive session and choose **Global** to
+select a prompt and edit its current contents. After saving, cancelling the
+editor, or rejecting a blank edit, the menu opens again; cancel to return to
+scope selection or exit. You can also edit the files directly.
 
 ## Development
 
