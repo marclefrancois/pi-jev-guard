@@ -23,7 +23,7 @@ type ShellToken = {
   value: string;
   hasUnquotedGlob: boolean;
   hasMalformedBracket: boolean;
-  quoted: boolean;
+  hasEscapedOrQuoted: boolean;
 };
 
 type ParsedOperand = {
@@ -95,7 +95,7 @@ function parseShellCommand(command: string): ParsedSubcommand[] | undefined {
   let hasUnquotedGlob = false;
   let hasMalformedBracket = false;
   let openBracket = false;
-  let tokenQuoted = false;
+  let hasEscapedOrQuoted = false;
   let i = 0;
 
   const finishToken = () => {
@@ -105,14 +105,14 @@ function parseShellCommand(command: string): ParsedSubcommand[] | undefined {
       value: currentValue,
       hasUnquotedGlob,
       hasMalformedBracket,
-      quoted: tokenQuoted,
+      hasEscapedOrQuoted,
     });
     currentValue = "";
     inToken = false;
     hasUnquotedGlob = false;
     hasMalformedBracket = false;
     openBracket = false;
-    tokenQuoted = false;
+    hasEscapedOrQuoted = false;
   };
 
   const finishSubcommand = (): boolean => {
@@ -168,7 +168,7 @@ function parseShellCommand(command: string): ParsedSubcommand[] | undefined {
 
     if (ch === "'") {
       inToken = true;
-      tokenQuoted = true;
+      hasEscapedOrQuoted = true;
       i++;
       let closed = false;
       while (i < command.length) {
@@ -186,7 +186,7 @@ function parseShellCommand(command: string): ParsedSubcommand[] | undefined {
 
     if (ch === '"') {
       inToken = true;
-      tokenQuoted = true;
+      hasEscapedOrQuoted = true;
       i++;
       let closed = false;
       while (i < command.length) {
@@ -219,6 +219,7 @@ function parseShellCommand(command: string): ParsedSubcommand[] | undefined {
     if (ch === "\\") {
       if (i + 1 >= command.length) return undefined;
       inToken = true;
+      hasEscapedOrQuoted = true;
       currentValue += command[i + 1];
       i += 2;
       continue;
@@ -254,11 +255,11 @@ function parseShellCommand(command: string): ParsedSubcommand[] | undefined {
 
     for (let idx = 1; idx < tokens.length; idx++) {
       const token = tokens[idx];
-      if (!endOfOptions && !token.quoted && token.value === "--") {
+      if (!endOfOptions && token.value === "--") {
         endOfOptions = true;
         continue;
       }
-      if (!endOfOptions && !token.quoted && token.value.startsWith("-")) {
+      if (!endOfOptions && token.value.startsWith("-")) {
         if (token.value === "-") return undefined;
         if (token.value.startsWith("--")) {
           if (!spec.long.has(token.value)) return undefined;
@@ -292,6 +293,9 @@ async function expandOperand(operand: ParsedOperand, cwd: string): Promise<strin
   if (token.hasMalformedBracket) return undefined;
   if (!token.hasUnquotedGlob) {
     return [token.value];
+  }
+  if (token.hasEscapedOrQuoted) {
+    return undefined;
   }
 
   const pattern = token.value;
@@ -401,13 +405,19 @@ async function resolveSafePath(rawPath: string, cwd: string): Promise<ResolvedPa
   }
 }
 
+const CASE_INSENSITIVE_PATHS = process.platform === "darwin" || process.platform === "win32";
+
+function normalizeForComparison(filePath: string): string {
+  return CASE_INSENSITIVE_PATHS ? filePath.toLowerCase() : filePath;
+}
+
 function isStrictlyInside(child: string, root: string): boolean {
-  const rel = path.relative(root, child);
+  const rel = path.relative(normalizeForComparison(root), normalizeForComparison(child));
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function isSameOrInside(child: string, root: string): boolean {
-  return child === root || isStrictlyInside(child, root);
+  return normalizeForComparison(child) === normalizeForComparison(root) || isStrictlyInside(child, root);
 }
 
 async function collectTmpRoots(): Promise<string[]> {
@@ -463,7 +473,7 @@ async function classifyPath(
     }
   }
   for (const protectedFile of ctx.protectedConfigFiles) {
-    if (canonicalPath === protectedFile) {
+    if (normalizeForComparison(canonicalPath) === normalizeForComparison(protectedFile)) {
       return undefined;
     }
     if (isDirectoryMutation && isSameOrInside(protectedFile, canonicalPath)) {
@@ -636,7 +646,12 @@ export async function evaluateDeterministicBypass(
       }
 
       const pathsToCheck: string[] = [resolved.symlinkPath];
-      if (resolved.isSymlink && !target.isRm) {
+      const forcesSymlinkDereference =
+        target.rawPath.endsWith("/") ||
+        target.rawPath.endsWith(path.sep) ||
+        target.rawPath.endsWith("/.") ||
+        target.rawPath.endsWith(`${path.sep}.`);
+      if (resolved.isSymlink && (!target.isRm || forcesSymlinkDereference)) {
         if (!resolved.targetPath) {
           return { allowed: false };
         }

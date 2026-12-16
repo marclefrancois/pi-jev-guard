@@ -457,4 +457,74 @@ describe("deterministic bypass evaluator", () => {
       cwd: repoRoot, allowTmpFiles: true, allowRepoFiles: true,
     })).resolves.toEqual({ allowed: true, reason: "tmp + repo" });
   });
+
+  it("parses quoted flags identically to unquoted flags before --", async () => {
+    const repoRoot = createRepo();
+    const targetDir = path.join(repoRoot, "nested");
+    mkdirSync(targetDir);
+
+    for (const command of [
+      `rm "-rf" ${JSON.stringify(targetDir)}`,
+      `rm '-r' ${JSON.stringify(targetDir)}`,
+      `rm "--recursive" ${JSON.stringify(targetDir)}`,
+      `cp "-s" ${JSON.stringify(path.join(repoRoot, "a.txt"))} ${JSON.stringify(path.join(repoRoot, "b.txt"))}`,
+    ]) {
+      await expect(evaluateDeterministicBypass(event("bash", { command }), {
+        cwd: repoRoot, allowTmpFiles: false, allowRepoFiles: true,
+      })).resolves.toEqual({ allowed: false });
+    }
+
+    await expect(evaluateDeterministicBypass(event("bash", { command: `rm "--" "-rf"` }), {
+      cwd: repoRoot, allowTmpFiles: false, allowRepoFiles: true,
+    })).resolves.toEqual({ allowed: true, reason: "repo" });
+  });
+
+  it("rejects rm on a symlink with trailing slash or /. when target is outside allowed zones", async () => {
+    const outsideDir = path.join(os.homedir(), `.pi-jev-guard-nonexistent-${process.pid}`);
+    const tmpLink = path.join(temporaryRoot, "escape-link");
+    symlinkSync(outsideDir, tmpLink);
+
+    for (const suffix of ["/", "/."]) {
+      await expect(evaluateDeterministicBypass(event("bash", { command: `rm -rf ${tmpLink}${suffix}` }), {
+        cwd: temporaryRoot, allowTmpFiles: true, allowRepoFiles: false,
+      })).resolves.toEqual({ allowed: false });
+    }
+
+    await expect(evaluateDeterministicBypass(event("bash", { command: `rm -rf ${tmpLink}` }), {
+      cwd: temporaryRoot, allowTmpFiles: true, allowRepoFiles: false,
+    })).resolves.toEqual({ allowed: true, reason: "tmp" });
+  });
+
+  it("rejects mixed quoted or escaped tokens with unquoted globs", async () => {
+    const repoRoot = createRepo();
+    writeFileSync(path.join(repoRoot, "afoo.txt"), "1");
+    writeFileSync(path.join(repoRoot, "[a]foo.txt"), "2");
+
+    for (const command of [
+      `touch '[a]'*.txt`,
+      `touch "[a]"*.txt`,
+      `touch \\**.txt`,
+      `touch a\\*.txt*`,
+    ]) {
+      await expect(evaluateDeterministicBypass(event("bash", { command }), {
+        cwd: repoRoot, allowTmpFiles: false, allowRepoFiles: true,
+      })).resolves.toEqual({ allowed: false });
+    }
+  });
+
+  it.runIf(process.platform === "darwin" || process.platform === "win32")(
+    "protects guard config files case-insensitively on case-insensitive platforms",
+    async () => {
+      const repoRoot = createRepo();
+      for (const target of [
+        path.join(repoRoot, ".PI", "jev-guard.json"),
+        path.join(repoRoot, ".pi", "JEV-GUARD.JSON"),
+        path.join(agentDir, "JEV-GUARD", "config.json"),
+      ]) {
+        await expect(evaluateDeterministicBypass(fileEvent("write", target), {
+          cwd: repoRoot, ...bothZones,
+        })).resolves.toEqual({ allowed: false });
+      }
+    },
+  );
 });

@@ -962,6 +962,29 @@ describe("global danger guard", () => {
     expect(rejected.classifyCalls.some((call) => call.classify)).toBe(true);
   });
 
+  it("loads project config from user_bash event.cwd rather than ctx.cwd", async () => {
+    const repoA = createGitProject("user-bash-repo-a");
+    const repoB = createGitProject("user-bash-repo-b");
+    mkdirSync(path.join(repoA, ".pi"), { recursive: true });
+    mkdirSync(path.join(repoB, ".pi"), { recursive: true });
+    writeFileSync(path.join(repoA, ".pi", "jev-guard.json"), JSON.stringify({ allowRepoFiles: true }));
+    writeFileSync(path.join(repoB, ".pi", "jev-guard.json"), JSON.stringify({ allowRepoFiles: false }));
+
+    const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown>>();
+    extension({ on: (name: string, handler: (event: any, ctx: any) => Promise<unknown>) => handlers.set(name, handler), registerTool: () => {} } as any);
+    const run = setup({ cwd: repoA });
+
+    await expect(handlers.get("user_bash")!({ command: "touch file.txt", cwd: repoB }, run.ctx)).resolves.toBeUndefined();
+    expect(run.classifyCalls.some((call) => call.classify)).toBe(true);
+
+    writeFileSync(path.join(repoB, ".pi", "jev-guard.json"), "{");
+    const malformed = setup({ cwd: repoA });
+    await expect(handlers.get("user_bash")!({ command: "touch file.txt", cwd: repoB }, malformed.ctx)).resolves.toMatchObject({
+      result: { exitCode: 1, output: expect.stringMatching(/config/i) },
+    });
+    expect(malformed.classifyCalls).toHaveLength(0);
+  });
+
   it("registers tool_call and user_bash hooks with the complete ExtensionAPI", async () => {
     const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown>>();
     extension({

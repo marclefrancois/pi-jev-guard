@@ -222,9 +222,15 @@ export async function handleGlobalToolCall(
       allowedWidgetFlashTimer = timer;
     }
   };
+  const effectiveCwd =
+    event.toolName === "user_bash" &&
+    typeof (event.input as Record<string, unknown> | undefined)?.cwd === "string" &&
+    ((event.input as Record<string, unknown>).cwd as string).length > 0
+      ? ((event.input as Record<string, unknown>).cwd as string)
+      : ctx.cwd;
   let guardConfig: GuardConfig;
   try {
-    guardConfig = await loadGuardConfig(ctx.cwd);
+    guardConfig = await loadGuardConfig(effectiveCwd);
   } catch (error) {
     if (!isCurrent()) return expiredDecision;
     const detail = error instanceof Error ? error.message : String(error);
@@ -233,7 +239,7 @@ export async function handleGlobalToolCall(
   }
   if (!isCurrent()) return expiredDecision;
   const bypass = await evaluateDeterministicBypass(event, {
-    cwd: ctx.cwd,
+    cwd: effectiveCwd,
     allowTmpFiles: guardConfig.allowTmpFiles,
     allowRepoFiles: guardConfig.allowRepoFiles,
   });
