@@ -53,10 +53,11 @@ export async function savePrompt(file: PromptFile, content: string): Promise<voi
   await writeGuardFile(file, content);
 }
 
-export async function writeGuardFile(file: string, content: string): Promise<void> {
-  const directory = guardDir();
+export async function writeAtomicFile(filePath: string, content: string): Promise<void> {
+  const directory = path.dirname(filePath);
+  const fileName = path.basename(filePath);
   await fs.mkdir(directory, { recursive: true });
-  const temporary = path.join(directory, `.${file}.${randomUUID()}.tmp`);
+  const temporary = path.join(directory, `.${fileName}.${randomUUID()}.tmp`);
   let handle: fs.FileHandle | undefined;
   let created = false;
   try {
@@ -65,10 +66,14 @@ export async function writeGuardFile(file: string, content: string): Promise<voi
     await handle.writeFile(content, "utf8");
     await handle.close();
     handle = undefined;
-    await fs.rename(temporary, path.join(directory, file));
+    await fs.rename(temporary, filePath);
   } catch (error) {
     if (handle) await handle.close().catch(() => {});
     if (created) await fs.unlink(temporary).catch(() => {});
     throw error;
   }
+}
+
+export async function writeGuardFile(file: string, content: string): Promise<void> {
+  await writeAtomicFile(path.join(guardDir(), file), content);
 }
