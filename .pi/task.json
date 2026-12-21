@@ -1,0 +1,22 @@
+{
+  "agents": {
+    "testPlanner": {
+      "model": "subq/subq-savant-latest"
+    },
+    "testWriter": {
+      "model": "subq/subq-savant-latest"
+    },
+    "codeWriter": {
+      "model": "subq/subq-savant-latest"
+    },
+    "refactorer": {
+      "model": "subq/subq-savant-latest"
+    },
+    "reviewer": {
+      "model": "subq/subq-savant-latest"
+    },
+    "main": {
+      "model": "subq/subq-savant-latest"
+    }
+  }
+}
