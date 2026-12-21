@@ -23,11 +23,32 @@ score.
 - Danger score > danger threshold (default 0.60) → a confirmation prompt is
   shown. If the user declines, dismisses, or no UI is available, the call is
   **blocked**.
+- When a confirmation is required and UI is available, the guard asks the
+  current Pi session chat model to explain what is dangerous in that call. The
+  explanation uses the same three JEV prompt files
+  (`dangerous-instructions.md`, `dangerous-true.md`, `dangerous-false.md`),
+  tool name and serialized input that were sent to the classifier. The
+  explanation is shown in the confirmation dialog before the raw tool input.
+- In TUI mode, a loading line (`⏳ pi-jev-guard · Asking <provider>/<model> to
+  explain the danger…`) is shown in the widget while the explanation request
+  is pending.
+- The explanation request has a hard timeout of 10 seconds.
+- Any explanation failure (no chat model, no configured auth, request error,
+  timeout, aborted response, empty text) is silently ignored and falls back to
+  the existing confirmation without an explanation. It never changes the
+  allow/confirm/block decision and never blocks the call.
+- No explanation is requested for allowed calls, deterministically bypassed
+  calls, or calls blocked because no UI is available.
+- No new configuration is required: the guard uses Pi's configured session
+  model and credentials through the model registry. No API key is stored in
+  `config.json`, and `/jev-guard-config` has no new entry for this.
 - Fail-closed: invalid global or project config, prompt setup or read failure,
   classifier unavailable, assessment error, invalid response, or a shut-down
   session all result in a block.
 - Classifier usage is recorded in the session (`guard` / `Tools` / "Command
-  classifier") but never affects the decision.
+  classifier") but never affects the decision. Explanation usage is recorded
+  the same way (`guard` / `Tools` / "Danger explanation") and never affects
+  the decision.
 
 ## Install
 

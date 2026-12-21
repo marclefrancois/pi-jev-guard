@@ -25,6 +25,12 @@ vi.mock("@earendil-works/pi-tui", () => ({
 }));
 
 import extension, { buildDangerContext, handleGlobalToolCall } from "../index.ts";
+import {
+  EXPLANATION_TIMEOUT_MS,
+  buildExplanationPrompt,
+  explanationTextFromMessage,
+  explainDanger,
+} from "../explanation.ts";
 
 function classifierResult(probability: number, extra: Record<string, unknown> = {}) {
   return {
@@ -34,9 +40,59 @@ function classifierResult(probability: number, extra: Record<string, unknown> = 
   } as any;
 }
 
+const chatModel = { provider: "openai", id: "gpt-test", api: "openai-completions" } as any;
+
+const defaultExplanationUsage = {
+  input: 12,
+  output: 6,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 18,
+  cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+};
+
+function assistantMessage(text: string, extra: Record<string, unknown> = {}) {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: "openai-completions",
+    provider: "openai",
+    model: "gpt-test",
+    usage: defaultExplanationUsage,
+    stopReason: "stop",
+    timestamp: 1_700_000_000_000,
+    ...extra,
+  } as any;
+}
+
+function assistantMessageWithContent(content: any[], extra: Record<string, unknown> = {}) {
+  return assistantMessage("unused", { content, ...extra });
+}
+
+function currentPrompts() {
+  return {
+    instructions: bundledPrompts[promptFiles[0]],
+    dangerousTrue: bundledPrompts[promptFiles[1]],
+    dangerousFalse: bundledPrompts[promptFiles[2]],
+  };
+}
+
+function expectedConfirmationSummary(
+  toolName: string,
+  input: Record<string, unknown>,
+  probability: number,
+  threshold: number,
+): string {
+  const percent = Math.round(probability * 100);
+  return `Confirmation required: danger score ${percent}% (${probability}) exceeds ${Math.round(threshold * 100)}% (${threshold.toFixed(2)}) threshold.\nTool: ${toolName}\nInput:\n${JSON.stringify(input, null, 2)}`;
+}
+
 function setup(options: {
   result?: any;
   model?: unknown;
+  chatModel?: unknown;
+  complete?: (...args: any[]) => any;
+  hasConfiguredAuth?: (model: any) => boolean;
   classifyError?: Error;
   hasUI?: boolean;
   mode?: string;
@@ -51,6 +107,8 @@ function setup(options: {
 } = {}) {
   const model = options.model === undefined ? { provider: "typesafe", id: "jev-latest" } : options.model;
   const classifyCalls: any[] = [];
+  const completeCalls: any[] = [];
+  const hasConfiguredAuthCalls: any[] = [];
   const confirms: any[] = [];
   const notifications: any[] = [];
   const widgets: any[] = [];
@@ -76,9 +134,19 @@ function setup(options: {
   };
   const ctx = {
     cwd,
+    ...(options.chatModel !== undefined ? { model: options.chatModel } : {}),
     modelRegistry: {
       getModelOfType: (...args: any[]) => (classifyCalls.push({ lookup: args }), model),
       getAvailableOfType: async (type: string) => (type === "classifier" ? options.availableClassifiers ?? [] : []),
+      hasConfiguredAuth: (targetModel: any) => {
+        hasConfiguredAuthCalls.push(targetModel);
+        return options.hasConfiguredAuth ? options.hasConfiguredAuth(targetModel) : true;
+      },
+      complete: async (...args: any[]) => {
+        completeCalls.push(args);
+        if (options.complete) return options.complete(...args);
+        return assistantMessage("This command deletes files and directories.");
+      },
       classify: async (...args: any[]) => {
         classifyCalls.push({ classify: args });
         if (options.classifyError) throw options.classifyError;
@@ -103,7 +171,7 @@ function setup(options: {
       },
     },
   } as any;
-  return { ctx, classifyCalls, confirms, notifications, widgets, terminalInputHandlers, unsubscribeTerminalInput, scopePrompts };
+  return { ctx, classifyCalls, completeCalls, hasConfiguredAuthCalls, confirms, notifications, widgets, terminalInputHandlers, unsubscribeTerminalInput, scopePrompts };
 }
 
 function deferred<T>() {
@@ -1356,5 +1424,746 @@ describe("global danger guard", () => {
     const { ctx, confirms } = setup({ result: classifierResult(0.8), hasUI: false });
     expect(await handleGlobalToolCall({ toolName: "bash", input: {} }, ctx)).toMatchObject({ block: true });
     expect(confirms).toHaveLength(0);
+  });
+});
+
+describe("danger explanation", () => {
+  it("builds the explanation prompt with the loaded JEV prompts, tool name and serialized input", () => {
+    const prompts = {
+      instructions: "custom instructions",
+      dangerousTrue: "custom true",
+      dangerousFalse: "custom false",
+    };
+    const inputText = JSON.stringify({ command: "rm -rf /tmp/example" }, null, 2);
+
+    const prompt = buildExplanationPrompt("bash", inputText, prompts);
+
+    expect(prompt).toBe(`Check, I asked this to JEV: custom instructions
+yes is custom true
+no is custom false
+
+and then JEV said yes, it is dangerous, for the following command:
+Tool: bash
+{
+  "command": "rm -rf /tmp/example"
+}
+
+Explain what is dangerous in this command.`);
+    expect(prompt).toContain(prompts.instructions);
+    expect(prompt).toContain(prompts.dangerousTrue);
+    expect(prompt).toContain(prompts.dangerousFalse);
+    expect(prompt).toContain("Tool: bash");
+    expect(prompt).toContain(inputText);
+    expect(prompt).toContain("Explain what is dangerous in this command.");
+  });
+
+  it("shows the model explanation before the raw input and keeps the confirmation title and summary", async () => {
+    const explanation = "This removes /tmp/guard-example recursively and irreversibly.";
+    const { ctx, completeCalls, confirms } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => assistantMessage(explanation),
+      approved: false,
+    });
+
+    const decision = await handleGlobalToolCall(dangerousCall, ctx);
+
+    expect(decision).toEqual({
+      block: true,
+      reason: "Tool call blocked: user declined or dismissed the danger confirmation (90%).",
+    });
+    expect(completeCalls).toHaveLength(1);
+    expect(completeCalls[0][0]).toBe(chatModel);
+    expect(completeCalls[0][2].timeoutMs).toBe(10_000);
+    expect(completeCalls[0][2].signal).toBeInstanceOf(AbortSignal);
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0][0]).toBe("Confirm potentially dangerous bash call (90%)");
+    const message = String(confirms[0][1]);
+    expect(message.startsWith(`Danger explanation:\n${explanation}\n\n`)).toBe(true);
+    expect(message.indexOf("Danger explanation:")).toBeLessThan(message.indexOf("Input:"));
+    expect(message).toContain("Confirmation required: danger score 90% (0.9) exceeds 60% (0.60) threshold.");
+    expect(message).toContain("Tool: bash");
+    expect(message).toContain("0.9");
+    expect(message).toContain("0.60");
+    expect(message).toContain('"command": "rm -rf /tmp/guard-example"');
+    expect(message).toBe(
+      `Danger explanation:\n${explanation}\n\n${expectedConfirmationSummary("bash", dangerousCall.input, 0.9, 0.6)}`,
+    );
+  });
+
+  it("allows a confirmed dangerous call that has an explanation", async () => {
+    const explanation = "It deletes the directory.";
+    const { ctx, confirms } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => assistantMessage(explanation),
+      approved: true,
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toBeUndefined();
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0][1]).toBe(
+      `Danger explanation:\n${explanation}\n\n${expectedConfirmationSummary("bash", dangerousCall.input, 0.9, 0.6)}`,
+    );
+  });
+
+  it("does not ask for an explanation or confirm when the call is at or below the threshold", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, completeCalls, confirms, widgets } = setup({
+        result: classifierResult(0.6),
+        chatModel,
+      });
+
+      await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toBeUndefined();
+
+      expect(completeCalls).toHaveLength(0);
+      expect(confirms).toHaveLength(0);
+      expect(widgets.every(([, content]) => content === undefined || !JSON.stringify(content).includes("Asking"))).toBe(true);
+      expect(widgets.every(([, content]) => content === undefined || !JSON.stringify(content).includes("⏳"))).toBe(true);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not call complete or change the confirmation when no chat model is configured", async () => {
+    const { ctx, completeCalls, confirms, notifications } = setup({
+      result: classifierResult(0.9),
+      approved: false,
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toMatchObject({ block: true });
+
+    expect(completeCalls).toHaveLength(0);
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0][1]).toBe(expectedConfirmationSummary("bash", dangerousCall.input, 0.9, 0.6));
+    expect(String(confirms[0][1])).not.toContain("Danger explanation:");
+    expect(notifications).toHaveLength(0);
+  });
+
+  it("does not call complete when the chat model has no configured auth", async () => {
+    const { ctx, completeCalls, confirms, notifications } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      hasConfiguredAuth: () => false,
+      approved: false,
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toMatchObject({ block: true });
+
+    expect(completeCalls).toHaveLength(0);
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0][1]).toBe(expectedConfirmationSummary("bash", dangerousCall.input, 0.9, 0.6));
+    expect(String(confirms[0][1])).not.toContain("Danger explanation:");
+    expect(notifications).toHaveLength(0);
+  });
+
+  const explanationFailureCases: [string, () => Promise<any>][] = [
+    ["throws", async () => { throw new Error("provider offline"); }],
+    ["returns an error stop reason", async () => assistantMessage("ignored", { stopReason: "error", errorMessage: "failed" })],
+    ["returns an aborted stop reason", async () => assistantMessage("ignored", { stopReason: "aborted" })],
+    ["returns empty text", async () => assistantMessage("")],
+    ["returns whitespace text", async () => assistantMessage("  \n\t  ")],
+  ];
+  it.each(explanationFailureCases)("keeps the existing confirmation when complete %s", async (_case, complete) => {
+    const { ctx, completeCalls, confirms, notifications } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete,
+      approved: false,
+    });
+
+    const decision = await handleGlobalToolCall(dangerousCall, ctx);
+
+    expect(completeCalls).toHaveLength(1);
+    expect(decision).toEqual({
+      block: true,
+      reason: "Tool call blocked: user declined or dismissed the danger confirmation (90%).",
+    });
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0][1]).toBe(expectedConfirmationSummary("bash", dangerousCall.input, 0.9, 0.6));
+    expect(String(confirms[0][1])).not.toContain("Danger explanation:");
+    expect(notifications).toHaveLength(0);
+  });
+
+  it("shows and clears the loading widget in TUI mode around the explanation request", async () => {
+    const loadingLine = "⏳ pi-jev-guard · Asking openai/gpt-test to explain the danger…";
+    const completion = deferred<any>();
+    const completeStarted = deferred<void>();
+    const { ctx, confirms, widgets } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => {
+        completeStarted.resolve();
+        return completion.promise;
+      },
+      approved: false,
+    });
+    const originalConfirm = ctx.ui.confirm;
+    let widgetsAtConfirm: any[] = [];
+    ctx.ui.confirm = async (...args: any[]) => {
+      widgetsAtConfirm = widgets.slice();
+      return originalConfirm(...args);
+    };
+
+    const pending = handleGlobalToolCall(dangerousCall, ctx);
+    await completeStarted.promise;
+
+    expect(widgets.at(-1)?.[0]).toBe("pi-jev-guard");
+    expect(widgets.at(-1)?.[1]).toContain(loadingLine);
+
+    completion.resolve(assistantMessage("The command deletes files."));
+    await expect(pending).resolves.toMatchObject({ block: true });
+
+    expect(widgetsAtConfirm.at(-1)).toEqual(["pi-jev-guard", undefined]);
+    expect(widgets.some(([id, content]) => id === "pi-jev-guard" && content === undefined)).toBe(true);
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0][1]).toBe(
+      `Danger explanation:\nThe command deletes files.\n\n${expectedConfirmationSummary("bash", dangerousCall.input, 0.9, 0.6)}`,
+    );
+  });
+
+  it("clears the TUI loading widget when the explanation fails", async () => {
+    const loadingLine = "⏳ pi-jev-guard · Asking openai/gpt-test to explain the danger…";
+    const completion = deferred<any>();
+    const completeStarted = deferred<void>();
+    const { ctx, confirms, notifications, widgets } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => {
+        completeStarted.resolve();
+        return completion.promise;
+      },
+      approved: false,
+    });
+    const originalConfirm = ctx.ui.confirm;
+    let widgetsAtConfirm: any[] = [];
+    ctx.ui.confirm = async (...args: any[]) => {
+      widgetsAtConfirm = widgets.slice();
+      return originalConfirm(...args);
+    };
+
+    const pending = handleGlobalToolCall(dangerousCall, ctx);
+    await completeStarted.promise;
+    expect(widgets.at(-1)?.[1]).toContain(loadingLine);
+
+    completion.resolve(assistantMessage("ignored", { stopReason: "error" }));
+    await expect(pending).resolves.toMatchObject({ block: true });
+
+    expect(widgetsAtConfirm.at(-1)).toEqual(["pi-jev-guard", undefined]);
+    expect(confirms).toHaveLength(1);
+    expect(String(confirms[0][1])).not.toContain("Danger explanation:");
+    expect(notifications).toHaveLength(0);
+  });
+
+  it("requests the explanation in non-TUI mode without setting a loading widget", async () => {
+    const { ctx, completeCalls, confirms, widgets } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => assistantMessage("The command deletes files."),
+      mode: "json",
+      approved: false,
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toMatchObject({ block: true });
+
+    expect(completeCalls).toHaveLength(1);
+    expect(widgets).toHaveLength(0);
+    expect(confirms).toHaveLength(1);
+    expect(String(confirms[0][1])).toContain("Danger explanation:\nThe command deletes files.\n\n");
+  });
+
+  it("includes the explanation in the user_bash confirmation", async () => {
+    const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown>>();
+    extension({
+      on: (event: string, callback: (event: any, ctx: any) => Promise<unknown>) => handlers.set(event, callback),
+      registerTool: () => {},
+    } as any);
+    const { ctx, confirms } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => assistantMessage("Deletes the target directory."),
+      approved: false,
+    });
+
+    await expect(
+      handlers.get("user_bash")!({ command: dangerousCall.input.command, cwd: ctx.cwd }, ctx),
+    ).resolves.toEqual({
+      result: {
+        output: expect.stringMatching(/blocked|declined/i),
+        exitCode: 1,
+        cancelled: false,
+        truncated: false,
+      },
+    });
+    expect(confirms).toHaveLength(1);
+    expect(String(confirms[0][1]).startsWith("Danger explanation:\nDeletes the target directory.\n\n")).toBe(true);
+    expect(String(confirms[0][1])).toContain(dangerousCall.input.command);
+  });
+
+  it("records explanation usage with the guard Tools role even when declined", async () => {
+    const usage = {
+      input: 20,
+      output: 8,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 28,
+      cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 },
+    };
+    const { ctx, confirms } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => assistantMessage("The command deletes files.", { usage }),
+      approved: false,
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toMatchObject({ block: true });
+
+    expect(ctx.sessionManager.appendUsage).toHaveBeenCalledTimes(1);
+    expect(ctx.sessionManager.appendUsage).toHaveBeenCalledWith(
+      "guard",
+      "Tools",
+      "Danger explanation",
+      usage,
+      "jev explain",
+    );
+    expect(confirms).toHaveLength(1);
+  });
+
+  it("does not record explanation usage when the response has no usage", async () => {
+    const { ctx } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => assistantMessage("The command deletes files.", { usage: undefined }),
+      approved: false,
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toMatchObject({ block: true });
+    expect(ctx.sessionManager.appendUsage).not.toHaveBeenCalled();
+  });
+
+  it("keeps the confirmation and decision when recording explanation usage throws", async () => {
+    const { ctx, confirms, notifications } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => assistantMessage("The command deletes files."),
+      approved: false,
+    });
+    ctx.sessionManager.appendUsage = vi.fn(() => {
+      throw new Error("usage storage unavailable");
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toEqual({
+      block: true,
+      reason: "Tool call blocked: user declined or dismissed the danger confirmation (90%).",
+    });
+    expect(confirms).toHaveLength(1);
+    expect(String(confirms[0][1])).toContain("Danger explanation:\nThe command deletes files.\n\n");
+    expect(notifications).toHaveLength(0);
+  });
+
+  it("returns the expired-session block when the session shuts down while the explanation is pending", async () => {
+    const dispatch = await lifecycleGuard();
+    const completion = deferred<any>();
+    const completeStarted = deferred<void>();
+    const { ctx, confirms } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      complete: async () => {
+        completeStarted.resolve();
+        return completion.promise;
+      },
+    });
+    await dispatch("session_start", ctx);
+    const pending = dispatch("tool_call", ctx, dangerousCall);
+    await completeStarted.promise;
+
+    await dispatch("session_shutdown", ctx);
+    completion.resolve(assistantMessage("Too late."));
+
+    await expect(pending).resolves.toEqual({
+      block: true,
+      reason: "Tool call blocked: guard session has shut down or was replaced.",
+    });
+    expect(confirms).toHaveLength(0);
+  });
+
+  describe("explanationTextFromMessage", () => {
+    it("returns trimmed text for a stopped assistant message", () => {
+      expect(explanationTextFromMessage(assistantMessage("  \n  The command deletes files. \t\n"))).toBe("The command deletes files.");
+    });
+
+    it.each(["error", "aborted"])("returns undefined for stopReason %s", (stopReason) => {
+      expect(explanationTextFromMessage(assistantMessage("The command deletes files.", { stopReason }))).toBeUndefined();
+    });
+
+    it("returns undefined for empty and whitespace-only content", () => {
+      expect(explanationTextFromMessage(assistantMessageWithContent([]))).toBeUndefined();
+      expect(explanationTextFromMessage(assistantMessage(""))).toBeUndefined();
+      expect(explanationTextFromMessage(assistantMessage(" \n\t "))).toBeUndefined();
+    });
+
+    it("concatenates multiple text blocks and ignores non-text blocks", () => {
+      const message = assistantMessageWithContent([
+        { type: "thinking", thinking: "hidden reasoning" },
+        { type: "text", text: "  First part." },
+        { type: "toolCall", id: "call-1", name: "bash", arguments: {} },
+        { type: "text", text: "Second part.  " },
+      ]);
+      expect(explanationTextFromMessage(message)).toBe("First part.\nSecond part.");
+    });
+  });
+
+  describe("explainDanger", () => {
+    it("exposes the 10 second explanation timeout", () => {
+      expect(EXPLANATION_TIMEOUT_MS).toBe(10_000);
+    });
+
+    it("returns undefined without calling complete when no model is available", async () => {
+      const complete = vi.fn(async () => assistantMessage("The command deletes files."));
+      const hasConfiguredAuth = vi.fn(() => true);
+
+      const result = await explainDanger({
+        modelRegistry: { complete, hasConfiguredAuth } as any,
+        model: undefined,
+        toolName: "bash",
+        inputText: JSON.stringify(dangerousCall.input, null, 2),
+        prompts: currentPrompts(),
+      });
+
+      expect(result).toBeUndefined();
+      expect(complete).not.toHaveBeenCalled();
+    });
+
+    it("returns undefined without calling complete when auth is not configured", async () => {
+      const complete = vi.fn(async () => assistantMessage("The command deletes files."));
+      const hasConfiguredAuth = vi.fn(() => false);
+
+      const result = await explainDanger({
+        modelRegistry: { complete, hasConfiguredAuth } as any,
+        model: chatModel,
+        toolName: "bash",
+        inputText: JSON.stringify(dangerousCall.input, null, 2),
+        prompts: currentPrompts(),
+      });
+
+      expect(result).toBeUndefined();
+      expect(complete).not.toHaveBeenCalled();
+    });
+
+    it("calls complete with the model, prompt, timeout and signal, and returns text and usage", async () => {
+      const usage = {
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 15,
+        cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+      };
+      const complete = vi.fn(async () => assistantMessage("  The command deletes files.  ", { usage }));
+      const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+      const inputText = JSON.stringify(dangerousCall.input, null, 2);
+
+      const result = await explainDanger({
+        modelRegistry: { complete, hasConfiguredAuth: vi.fn(() => true) } as any,
+        model: chatModel,
+        toolName: "bash",
+        inputText,
+        prompts: currentPrompts(),
+      });
+
+      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+      expect(complete).toHaveBeenCalledTimes(1);
+      const [calledModel, context, requestOptions] = complete.mock.calls[0] as any[];
+      expect(calledModel).toBe(chatModel);
+      expect(context).toEqual({
+        messages: [{
+          role: "user",
+          content: buildExplanationPrompt("bash", inputText, currentPrompts()),
+          timestamp: expect.any(Number),
+        }],
+      });
+      expect(requestOptions.timeoutMs).toBe(10_000);
+      expect(requestOptions.signal).toBeInstanceOf(AbortSignal);
+      expect(result).toEqual({ text: "The command deletes files.", usage });
+    });
+
+    it("combines the supplied abort signal with the timeout signal", async () => {
+      const controller = new AbortController();
+      const started = deferred<AbortSignal>();
+      const complete = vi.fn((_model: any, _context: any, requestOptions: any) => {
+        started.resolve(requestOptions.signal);
+        return new Promise((resolve) => {
+          requestOptions.signal.addEventListener(
+            "abort",
+            () => resolve(assistantMessage("ignored", { stopReason: "aborted" })),
+            { once: true },
+          );
+        });
+      });
+
+      const pending = explainDanger({
+        modelRegistry: { complete, hasConfiguredAuth: vi.fn(() => true) } as any,
+        model: chatModel,
+        toolName: "bash",
+        inputText: JSON.stringify(dangerousCall.input, null, 2),
+        prompts: currentPrompts(),
+        signal: controller.signal,
+      });
+      const combinedSignal = await started.promise;
+      expect(combinedSignal.aborted).toBe(false);
+
+      controller.abort();
+      expect(combinedSignal.aborted).toBe(true);
+      await expect(pending).resolves.toBeUndefined();
+    });
+  });
+
+  it("does not ask for an explanation when the UI is unavailable", async () => {
+    const { ctx, completeCalls, confirms, widgets } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      hasUI: false,
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toEqual({
+      block: true,
+      reason: "Tool call blocked: danger probability is 90%, above 60%, and confirmation UI is unavailable.",
+    });
+    expect(completeCalls).toHaveLength(0);
+    expect(widgets).toHaveLength(0);
+    expect(confirms).toHaveLength(0);
+  });
+
+  it("does not ask for an explanation when the deterministic bypass allows the call", async () => {
+    const configPath = path.join(configuredPromptDir(), "config.json");
+    const tmpPath = path.join(temporaryRoot, "tmp-explanation.txt");
+    writeFileSync(tmpPath, "tmp");
+    writeFileSync(configPath, JSON.stringify({ allowTmpFiles: true }));
+    const tmpSetup = setup({ result: classifierResult(0.9), chatModel, mode: "json" });
+
+    await expect(handleGlobalToolCall({ toolName: "read", input: { path: tmpPath } }, tmpSetup.ctx)).resolves.toBeUndefined();
+    expect(tmpSetup.completeCalls).toHaveLength(0);
+    expect(tmpSetup.confirms).toHaveLength(0);
+
+    const repoRoot = createGitProject("explanation-bypass");
+    const repoFile = path.join(repoRoot, "file.txt");
+    writeFileSync(repoFile, "repo");
+    writeFileSync(configPath, JSON.stringify({ allowRepoFiles: true }));
+    const repoSetup = setup({ result: classifierResult(0.9), chatModel, mode: "json", cwd: repoRoot });
+
+    await expect(handleGlobalToolCall({ toolName: "read", input: { path: repoFile } }, repoSetup.ctx)).resolves.toBeUndefined();
+    expect(repoSetup.completeCalls).toHaveLength(0);
+    expect(repoSetup.confirms).toHaveLength(0);
+  });
+
+  it("does not ask for an explanation when classification fails", async () => {
+    const { ctx, completeCalls, confirms, notifications } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      classifyError: new Error("offline"),
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toEqual({
+      block: true,
+      reason: "Tool call blocked: danger assessment failed (offline).",
+    });
+    expect(completeCalls).toHaveLength(0);
+    expect(confirms).toHaveLength(0);
+    expect(notifications.some(([message, level]) => level === "error" && String(message).includes("offline"))).toBe(true);
+  });
+
+  it("does not ask for an explanation when the classifier result is invalid", async () => {
+    const { ctx, completeCalls, confirms, notifications } = setup({
+      result: { stopReason: "stop", answers: {} },
+      chatModel,
+    });
+
+    await expect(handleGlobalToolCall(dangerousCall, ctx)).resolves.toEqual({
+      block: true,
+      reason: "Tool call blocked: danger assessment returned no valid result.",
+    });
+    expect(completeCalls).toHaveLength(0);
+    expect(confirms).toHaveLength(0);
+    expect(notifications.some(([message, level]) => level === "error" && String(message).includes("JEV response"))).toBe(true);
+  });
+
+  it("sends the same tool name, serialized input and current prompts to the explanation model", async () => {
+    const { ctx, completeCalls } = setup({
+      result: classifierResult(0.9),
+      chatModel,
+      approved: false,
+    });
+
+    await handleGlobalToolCall(dangerousCall, ctx);
+    expect(completeCalls).toHaveLength(1);
+    expect(completeCalls[0][1].messages).toEqual([{
+      role: "user",
+      content: buildExplanationPrompt("bash", JSON.stringify(dangerousCall.input, null, 2), currentPrompts()),
+      timestamp: expect.any(Number),
+    }]);
+
+    writeFileSync(path.join(configuredPromptDir(), promptFiles[0]), "edited instructions for the next explanation");
+    await handleGlobalToolCall(dangerousCall, ctx);
+    expect(completeCalls).toHaveLength(2);
+    const updatedPrompts = { ...currentPrompts(), instructions: "edited instructions for the next explanation" };
+    expect(completeCalls[1][1].messages).toEqual([{
+      role: "user",
+      content: buildExplanationPrompt("bash", JSON.stringify(dangerousCall.input, null, 2), updatedPrompts),
+      timestamp: expect.any(Number),
+    }]);
+    expect(completeCalls[1][1].messages[0].content).toContain("edited instructions for the next explanation");
+  });
+
+  it("replaces a pending allowed-flash timer with the loading widget and clears it before confirmation", async () => {
+    vi.useFakeTimers();
+    try {
+      const completion = deferred<any>();
+      const completeStarted = deferred<void>();
+      const { ctx, confirms, widgets } = setup({
+        result: classifierResult(0.9),
+        chatModel,
+        complete: async () => {
+          completeStarted.resolve();
+          return completion.promise;
+        },
+        approved: false,
+      });
+      let classifyCount = 0;
+      ctx.modelRegistry.classify = async () =>
+        ++classifyCount === 1 ? classifierResult(0.1) : classifierResult(0.9);
+      const originalConfirm = ctx.ui.confirm;
+      let widgetsAtConfirm: any[] = [];
+      ctx.ui.confirm = async (...args: any[]) => {
+        widgetsAtConfirm = widgets.slice();
+        return originalConfirm(...args);
+      };
+
+      await expect(handleGlobalToolCall(safeCall, ctx)).resolves.toBeUndefined();
+      expect(vi.getTimerCount()).toBe(1);
+
+      const pending = handleGlobalToolCall(dangerousCall, ctx);
+      await completeStarted.promise;
+
+      const loadingLine = "⏳ pi-jev-guard · Asking openai/gpt-test to explain the danger…";
+      expect(widgets.at(-1)?.[1]).toContain(loadingLine);
+      expect(JSON.stringify(widgets)).not.toContain("Allowed");
+
+      completion.resolve(assistantMessage("The command deletes files."));
+      await expect(pending).resolves.toMatchObject({ block: true });
+
+      expect(widgetsAtConfirm.at(-1)).toEqual(["pi-jev-guard", undefined]);
+      expect(confirms).toHaveLength(1);
+      expect(String(confirms[0][1])).toContain("Danger explanation:\nThe command deletes files.\n\n");
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an overlapping allowed call's widget when an earlier explanation finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      const completionA = deferred<any>();
+      const completeStartedA = deferred<void>();
+      const a = setup({
+        result: classifierResult(0.9),
+        chatModel,
+        complete: async () => {
+          completeStartedA.resolve();
+          return completionA.promise;
+        },
+        approved: false,
+      });
+      const b = setup({
+        result: classifierResult(0.1),
+        chatModel,
+      });
+      b.ctx.ui = a.ctx.ui;
+
+      const pendingA = handleGlobalToolCall(dangerousCall, a.ctx);
+      await completeStartedA.promise;
+      expect(JSON.stringify(a.widgets.at(-1)?.[1])).toContain(
+        "⏳ pi-jev-guard · Asking openai/gpt-test to explain the danger…",
+      );
+
+      await expect(handleGlobalToolCall(safeCall, b.ctx)).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(a.widgets.at(-1)?.[0]).toBe("pi-jev-guard");
+      expect(JSON.stringify(a.widgets.at(-1)?.[1])).toContain("✅ pi-jev-guard · Allowed");
+
+      completionA.resolve(assistantMessage("Danger explanation text."));
+      await expect(pendingA).resolves.toEqual({
+        block: true,
+        reason: "Tool call blocked: user declined or dismissed the danger confirmation (90%).",
+      });
+
+      expect(a.widgets.at(-1)?.[0]).toBe("pi-jev-guard");
+      expect(a.widgets.at(-1)?.[1]).toBeDefined();
+      expect(JSON.stringify(a.widgets.at(-1)?.[1])).toContain("✅ pi-jev-guard · Allowed");
+      expect(a.confirms).toHaveLength(1);
+      expect(String(a.confirms[0][1])).toContain("Danger explanation:\nDanger explanation text.\n\n");
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not clear a replacement session's loading widget when an old explanation resolves", async () => {
+    vi.useFakeTimers();
+    try {
+      const dispatch = await lifecycleGuard();
+      const loadingLine = "⏳ pi-jev-guard · Asking openai/gpt-test to explain the danger…";
+      const oldCompletion = deferred<any>();
+      const oldStarted = deferred<void>();
+      const oldSession = setup({
+        result: classifierResult(0.9),
+        chatModel,
+        complete: async () => {
+          oldStarted.resolve();
+          return oldCompletion.promise;
+        },
+        approved: false,
+      });
+      const newCompletion = deferred<any>();
+      const newStarted = deferred<void>();
+      const replacement = setup({
+        result: classifierResult(0.9),
+        chatModel,
+        complete: async () => {
+          newStarted.resolve();
+          return newCompletion.promise;
+        },
+        approved: false,
+      });
+      replacement.ctx.ui = oldSession.ctx.ui;
+
+      await dispatch("session_start", oldSession.ctx);
+      const oldRun = dispatch("tool_call", oldSession.ctx, dangerousCall);
+      await oldStarted.promise;
+      expect(oldSession.widgets.at(-1)).toEqual(["pi-jev-guard", [loadingLine]]);
+
+      await dispatch("session_shutdown", oldSession.ctx);
+      await dispatch("session_start", replacement.ctx);
+      const newRun = dispatch("tool_call", replacement.ctx, dangerousCall);
+      await newStarted.promise;
+      expect(oldSession.widgets.at(-1)).toEqual(["pi-jev-guard", [loadingLine]]);
+
+      oldCompletion.resolve(assistantMessage("Too late."));
+      await expect(oldRun).resolves.toEqual({
+        block: true,
+        reason: "Tool call blocked: guard session has shut down or was replaced.",
+      });
+      expect(oldSession.widgets.at(-1)).toEqual(["pi-jev-guard", [loadingLine]]);
+
+      newCompletion.resolve(assistantMessage("New explanation."));
+      await expect(newRun).resolves.toMatchObject({ block: true });
+      await dispatch("session_shutdown", replacement.ctx);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 });
