@@ -4,6 +4,7 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, SessionManager, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { evaluateDeterministicBypass, type BypassReason } from "./deterministic-bypass.ts";
+import { explainDanger } from "./explanation.ts";
 import {
   DEFAULT_ALLOW_REPO_FILES,
   DEFAULT_ALLOW_TMP_FILES,
@@ -32,6 +33,7 @@ const WIDGET_KEY = "pi-jev-guard";
 const CTRL_G_REPEAT_DELAY_MS = 300;
 const ALLOWED_WIDGET_FLASH_MS = 100;
 let activeWidgetCleanup: (() => void) | undefined;
+let loadingWidgetOwner: symbol | undefined;
 let allowedWidgetFlashTimer: ReturnType<typeof setTimeout> | undefined;
 let lastAllowedSignature: string | undefined;
 let consecutiveAllowedCount = 0;
@@ -44,6 +46,7 @@ function cleanupSession() {
   sessionGeneration++;
   if (allowedWidgetFlashTimer) clearTimeout(allowedWidgetFlashTimer);
   allowedWidgetFlashTimer = undefined;
+  loadingWidgetOwner = undefined;
   activeWidgetCleanup?.();
   if (widgetContext) widgetContext.ui.setWidget(WIDGET_KEY, undefined);
   widgetContext = undefined;
@@ -133,6 +136,7 @@ export async function handleGlobalToolCall(
   ) => {
     if (!isCurrent() || ctx.mode !== "tui") return;
     activeWidgetCleanup?.();
+    loadingWidgetOwner = undefined;
     widgetContext = ctx;
     let expanded = false;
     let closed = false;
@@ -164,6 +168,7 @@ export async function handleGlobalToolCall(
       repeatTimer = undefined;
       repeatKey = undefined;
       unsubscribe();
+      loadingWidgetOwner = undefined;
       ctx.ui.setWidget(WIDGET_KEY, undefined);
       if (widgetContext === ctx) widgetContext = undefined;
       if (activeWidgetCleanup === cleanup) activeWidgetCleanup = undefined;
@@ -210,6 +215,7 @@ export async function handleGlobalToolCall(
 
     if (ctx.mode === "tui") {
       activeWidgetCleanup?.();
+      loadingWidgetOwner = undefined;
       if (allowedWidgetFlashTimer) clearTimeout(allowedWidgetFlashTimer);
       ctx.ui.setWidget(WIDGET_KEY, undefined);
       widgetContext = ctx;
@@ -316,11 +322,53 @@ export async function handleGlobalToolCall(
     };
   }
 
+  const explanationModel = ctx.model;
+  const showLoadingWidget = ctx.mode === "tui" && explanationModel !== undefined;
+  const loadingWidgetToken = Symbol("pi-jev-guard-loading");
+  if (showLoadingWidget) {
+    activeWidgetCleanup?.();
+    if (allowedWidgetFlashTimer) clearTimeout(allowedWidgetFlashTimer);
+    allowedWidgetFlashTimer = undefined;
+    widgetContext = ctx;
+    ctx.ui.setWidget(WIDGET_KEY, [
+      `⏳ pi-jev-guard · Asking ${explanationModel.provider}/${explanationModel.id} to explain the danger…`,
+    ]);
+    loadingWidgetOwner = loadingWidgetToken;
+  }
+  let explanation: Awaited<ReturnType<typeof explainDanger>>;
+  try {
+    explanation = await explainDanger({
+      modelRegistry: ctx.modelRegistry,
+      model: ctx.model,
+      toolName: event.toolName,
+      inputText: describeInput(event.input),
+      prompts,
+      signal: ctx.signal,
+    });
+  } finally {
+    if (showLoadingWidget && loadingWidgetOwner === loadingWidgetToken) {
+      ctx.ui.setWidget(WIDGET_KEY, undefined);
+      loadingWidgetOwner = undefined;
+      if (widgetContext === ctx) widgetContext = undefined;
+    }
+  }
+  if (!isCurrent()) return expiredDecision;
+  if (explanation?.usage) {
+    try {
+      (ctx.sessionManager as SessionManager).appendUsage("guard", "Tools", "Danger explanation", explanation.usage, "jev explain");
+    } catch {
+      // Persisting usage must not affect the confirmation decision.
+    }
+  }
+  const confirmationMessage = explanation?.text
+    ? `Danger explanation:\n${explanation.text}\n\n${summary}`
+    : summary;
+
   let approved = false;
   try {
     approved = await ctx.ui.confirm(
       `Confirm potentially dangerous ${event.toolName} call (${percent}%)`,
-      summary,
+      confirmationMessage,
     );
   } catch {
     // A failed or cancelled confirmation must never authorize the operation.
