@@ -142,11 +142,13 @@ function setup(options: {
         hasConfiguredAuthCalls.push(targetModel);
         return options.hasConfiguredAuth ? options.hasConfiguredAuth(targetModel) : true;
       },
-      complete: async (...args: any[]) => {
-        completeCalls.push(args);
-        if (options.complete) return options.complete(...args);
-        return assistantMessage("This command deletes files and directories.");
-      },
+      streamSimple: (...args: any[]) => ({
+        result: async () => {
+          completeCalls.push(args);
+          if (options.complete) return options.complete(...args);
+          return assistantMessage("This command deletes files and directories.");
+        },
+      }),
       classify: async (...args: any[]) => {
         classifyCalls.push({ classify: args });
         if (options.classifyError) throw options.classifyError;
@@ -1474,7 +1476,8 @@ Explain what is dangerous in this command.`);
     });
     expect(completeCalls).toHaveLength(1);
     expect(completeCalls[0][0]).toBe(chatModel);
-    expect(completeCalls[0][2].timeoutMs).toBe(10_000);
+    expect(completeCalls[0][2].reasoning).toBe("low");
+    expect(completeCalls[0][2].timeoutMs).toBe(15_000);
     expect(completeCalls[0][2].signal).toBeInstanceOf(AbortSignal);
     expect(confirms).toHaveLength(1);
     expect(confirms[0][0]).toBe("Confirm potentially dangerous bash call (90%)");
@@ -1816,16 +1819,16 @@ Explain what is dangerous in this command.`);
   });
 
   describe("explainDanger", () => {
-    it("exposes the 10 second explanation timeout", () => {
-      expect(EXPLANATION_TIMEOUT_MS).toBe(10_000);
+    it("exposes the 15 second explanation timeout", () => {
+      expect(EXPLANATION_TIMEOUT_MS).toBe(15_000);
     });
 
-    it("returns undefined without calling complete when no model is available", async () => {
-      const complete = vi.fn(async () => assistantMessage("The command deletes files."));
+    it("returns undefined without calling streamSimple when no model is available", async () => {
+      const streamSimple = vi.fn(() => ({ result: async () => assistantMessage("The command deletes files.") }));
       const hasConfiguredAuth = vi.fn(() => true);
 
       const result = await explainDanger({
-        modelRegistry: { complete, hasConfiguredAuth } as any,
+        modelRegistry: { streamSimple, hasConfiguredAuth } as any,
         model: undefined,
         toolName: "bash",
         inputText: JSON.stringify(dangerousCall.input, null, 2),
@@ -1833,15 +1836,15 @@ Explain what is dangerous in this command.`);
       });
 
       expect(result).toBeUndefined();
-      expect(complete).not.toHaveBeenCalled();
+      expect(streamSimple).not.toHaveBeenCalled();
     });
 
-    it("returns undefined without calling complete when auth is not configured", async () => {
-      const complete = vi.fn(async () => assistantMessage("The command deletes files."));
+    it("returns undefined without calling streamSimple when auth is not configured", async () => {
+      const streamSimple = vi.fn(() => ({ result: async () => assistantMessage("The command deletes files.") }));
       const hasConfiguredAuth = vi.fn(() => false);
 
       const result = await explainDanger({
-        modelRegistry: { complete, hasConfiguredAuth } as any,
+        modelRegistry: { streamSimple, hasConfiguredAuth } as any,
         model: chatModel,
         toolName: "bash",
         inputText: JSON.stringify(dangerousCall.input, null, 2),
@@ -1849,10 +1852,10 @@ Explain what is dangerous in this command.`);
       });
 
       expect(result).toBeUndefined();
-      expect(complete).not.toHaveBeenCalled();
+      expect(streamSimple).not.toHaveBeenCalled();
     });
 
-    it("calls complete with the model, prompt, timeout and signal, and returns text and usage", async () => {
+    it("calls streamSimple with reasoning low, timeout, and signal, and returns text and usage", async () => {
       const usage = {
         input: 10,
         output: 5,
@@ -1861,21 +1864,21 @@ Explain what is dangerous in this command.`);
         totalTokens: 15,
         cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
       };
-      const complete = vi.fn(async () => assistantMessage("  The command deletes files.  ", { usage }));
+      const streamSimple = vi.fn(() => ({ result: async () => assistantMessage("  The command deletes files.  ", { usage }) }));
       const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
       const inputText = JSON.stringify(dangerousCall.input, null, 2);
 
       const result = await explainDanger({
-        modelRegistry: { complete, hasConfiguredAuth: vi.fn(() => true) } as any,
+        modelRegistry: { streamSimple, hasConfiguredAuth: vi.fn(() => true) } as any,
         model: chatModel,
         toolName: "bash",
         inputText,
         prompts: currentPrompts(),
       });
 
-      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
-      expect(complete).toHaveBeenCalledTimes(1);
-      const [calledModel, context, requestOptions] = complete.mock.calls[0] as any[];
+      expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+      expect(streamSimple).toHaveBeenCalledTimes(1);
+      const [calledModel, context, requestOptions] = streamSimple.mock.calls[0] as any[];
       expect(calledModel).toBe(chatModel);
       expect(context).toEqual({
         messages: [{
@@ -1884,7 +1887,8 @@ Explain what is dangerous in this command.`);
           timestamp: expect.any(Number),
         }],
       });
-      expect(requestOptions.timeoutMs).toBe(10_000);
+      expect(requestOptions.reasoning).toBe("low");
+      expect(requestOptions.timeoutMs).toBe(15_000);
       expect(requestOptions.signal).toBeInstanceOf(AbortSignal);
       expect(result).toEqual({ text: "The command deletes files.", usage });
     });
@@ -1892,19 +1896,21 @@ Explain what is dangerous in this command.`);
     it("combines the supplied abort signal with the timeout signal", async () => {
       const controller = new AbortController();
       const started = deferred<AbortSignal>();
-      const complete = vi.fn((_model: any, _context: any, requestOptions: any) => {
-        started.resolve(requestOptions.signal);
-        return new Promise((resolve) => {
-          requestOptions.signal.addEventListener(
-            "abort",
-            () => resolve(assistantMessage("ignored", { stopReason: "aborted" })),
-            { once: true },
-          );
-        });
-      });
+      const streamSimple = vi.fn((_model: any, _context: any, requestOptions: any) => ({
+        result: () => {
+          started.resolve(requestOptions.signal);
+          return new Promise((resolve) => {
+            requestOptions.signal.addEventListener(
+              "abort",
+              () => resolve(assistantMessage("ignored", { stopReason: "aborted" })),
+              { once: true },
+            );
+          });
+        },
+      }));
 
       const pending = explainDanger({
-        modelRegistry: { complete, hasConfiguredAuth: vi.fn(() => true) } as any,
+        modelRegistry: { streamSimple, hasConfiguredAuth: vi.fn(() => true) } as any,
         model: chatModel,
         toolName: "bash",
         inputText: JSON.stringify(dangerousCall.input, null, 2),

@@ -32,7 +32,7 @@ score.
 - In TUI mode, a loading line (`⏳ pi-jev-guard · Asking <provider>/<model> to
   explain the danger…`) is shown in the widget while the explanation request
   is pending.
-- The explanation request has a hard timeout of 10 seconds.
+- The explanation request has a hard timeout of 15 seconds.
 - Any explanation failure (no chat model, no configured auth, request error,
   timeout, aborted response, empty text) is silently ignored and falls back to
   the existing confirmation without an explanation. It never changes the

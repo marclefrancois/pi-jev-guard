@@ -8,7 +8,7 @@ import {
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { Prompts } from "./prompt-config.ts";
 
-export const EXPLANATION_TIMEOUT_MS = 10_000;
+export const EXPLANATION_TIMEOUT_MS = 15_000;
 
 export function buildExplanationPrompt(toolName: string, inputText: string, prompts: Prompts): string {
   return `Check, I asked this to JEV: ${prompts.instructions}
@@ -29,7 +29,7 @@ export function explanationTextFromMessage(message: AssistantMessage): string | 
 }
 
 export async function explainDanger(options: {
-  modelRegistry: Pick<ModelRegistry, "complete" | "hasConfiguredAuth">;
+  modelRegistry: Pick<ModelRegistry, "streamSimple" | "hasConfiguredAuth">;
   model: Model<Api> | undefined;
   toolName: string;
   inputText: string;
@@ -43,11 +43,13 @@ export async function explainDanger(options: {
     const prompt = buildExplanationPrompt(toolName, inputText, prompts);
     const timeoutSignal = AbortSignal.timeout(EXPLANATION_TIMEOUT_MS);
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-    const message = await modelRegistry.complete(
-      model,
-      { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
-      { signal: combinedSignal, timeoutMs: EXPLANATION_TIMEOUT_MS },
-    );
+    const message = await modelRegistry
+      .streamSimple(
+        model,
+        { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
+        { reasoning: "low", signal: combinedSignal, timeoutMs: EXPLANATION_TIMEOUT_MS },
+      )
+      .result();
     const text = explanationTextFromMessage(message);
     if (!text) return undefined;
     return { text, usage: message.usage };
